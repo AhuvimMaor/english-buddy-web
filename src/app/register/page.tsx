@@ -31,7 +31,7 @@ export default function RegisterPage() {
     setError('');
     setLoading(true);
     try {
-      await signUp(email, password, name);
+      await signUp(email, password, name, level);
       router.push('/partners');
     } catch (err: any) {
       setError(err.message);
