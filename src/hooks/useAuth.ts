@@ -16,7 +16,8 @@ import {
 import { getDoc } from 'firebase/firestore';
 import { doc, setDoc, onSnapshot, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { auth, db } from '@/lib/firebase';
-import { UserProfile } from '@/types';
+import { EnglishLevel, UserProfile } from '@/types';
+import { resolveEnglishLevel } from '@/lib/userProfile';
 
 const EMPTY_AVAILABILITY = {
   sunday: [], monday: [], tuesday: [], wednesday: [],
@@ -99,7 +100,7 @@ export function useAuth() {
     await signInWithEmailAndPassword(auth, email, password);
   }, []);
 
-  const signUp = useCallback(async (email: string, password: string, displayName: string) => {
+  const signUp = useCallback(async (email: string, password: string, displayName: string, englishLevel?: EnglishLevel) => {
     const cred = await createUserWithEmailAndPassword(auth, email, password);
     await updateProfile(cred.user, { displayName });
 
@@ -107,7 +108,7 @@ export function useAuth() {
       displayName,
       email,
       photoURL: null,
-      englishLevel: 'beginner',
+      englishLevel: resolveEnglishLevel(englishLevel),
       nativeLanguage: 'hebrew',
       availability: EMPTY_AVAILABILITY,
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,

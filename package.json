@@ -16,15 +16,15 @@
   },
   "dependencies": {
     "@anuradev/capacitor-audio-toggle": "^7.0.0",
-    "@capacitor/android": "^8.3.3",
-    "@capacitor/cli": "^8.3.3",
-    "@capacitor/core": "^8.3.3",
-    "@capacitor/ios": "^8.3.3",
+    "@capacitor/android": "^8.6.3",
+    "@capacitor/cli": "^8.6.3",
+    "@capacitor/core": "^8.6.3",
+    "@capacitor/ios": "^8.6.3",
     "@capacitor/push-notifications": "^8.0.4",
     "@capgo/capacitor-audio-session": "^8.0.38",
     "firebase": "^12.12.1",
     "firebase-admin": "^13.8.0",
-    "next": "16.2.4",
+    "next": "16.4.6",
     "openai": "^6.39.0",
     "react": "19.2.4",
     "react-dom": "19.2.4"
@@ -35,9 +35,13 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9.39.5",
-    "eslint-config-next": "^16.2.4",
+    "eslint-config-next": "^16.4.6",
     "tailwindcss": "^4",
     "typescript": "^5",
     "vitest": "^4.1.8"
+  },
+  "overrides": {
+    "tar": "7.5.24",
+    "websocket-driver": "0.7.5"
   }
 }
