@@ -5,6 +5,7 @@ import { useEffect, useState, useRef, Suspense } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { AnalysisStatus } from '@/types';
+import { requestAnalysis } from '@/lib/analyzeClient';
 
 const STEPS = [
   { key: 'pending', label: 'Uploading recording', icon: '📤' },
@@ -27,16 +28,21 @@ function ProcessingContent() {
   const [failMessage, setFailMessage] = useState('');
   const [timedOut, setTimedOut] = useState(false);
   const triggeredRef = useRef(false);
+  const retryingRef = useRef(false);
 
-  // Trigger analysis API. The request can run for several minutes on a long
-  // call, so the Firestore listener below is the source of truth for
-  // progress/completion — we only surface *definitive* errors from here.
-  useEffect(() => {
-    if (!callId || triggeredRef.current) return;
-    triggeredRef.current = true;
+  // The route requires a Firebase ID token and checks the user is in the call.
+  const startAnalysis = () => {
+    if (!callId) return;
+    retryingRef.current = true;
+    setFailed(false);
+    setFailMessage('');
+    setTimedOut(false);
 
-    // The route requires a Firebase ID token and checks the user is in the call.
     const waitForUser = new Promise<string>((resolve, reject) => {
+      if (auth.currentUser) {
+        auth.currentUser.getIdToken().then(resolve, reject);
+        return;
+      }
       const unsub = auth.onAuthStateChanged((user) => {
         if (!user) return;
         unsub();
@@ -45,21 +51,14 @@ function ProcessingContent() {
     });
 
     waitForUser
-      .then((token) =>
-        fetch('/api/analyze', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ callId }),
-        })
-      )
-      .then(async (res) => {
-        if (res.ok) return;
+      .then((token) => requestAnalysis(callId, token))
+      .then((result) => {
+        if (result.ok) return;
         // Gateway timeouts (502/503/504) happen when the edge proxy gives up
         // while the server keeps processing — not fatal, let the listener win.
-        if (res.status >= 502 && res.status <= 504) return;
-        const data = await res.json().catch(() => ({}));
+        if (result.status >= 502 && result.status <= 504) return;
         setFailed(true);
-        setFailMessage(data.error || `Server error: ${res.status}`);
+        setFailMessage(result.error || `Server error: ${result.status}`);
       })
       .catch((err) => {
         // Network error / proxy timeout: the request may still be processing
@@ -67,6 +66,17 @@ function ProcessingContent() {
         // stall guard covers a request that truly never started.
         console.warn('[Processing] analyze request did not return cleanly:', err?.message || err);
       });
+  };
+
+  // Trigger analysis API. The request can run for several minutes on a long
+  // call, so the Firestore listener below is the source of truth for
+  // progress/completion — we only surface *definitive* errors from here.
+  useEffect(() => {
+    if (!callId || triggeredRef.current) return;
+    triggeredRef.current = true;
+    startAnalysis();
+    // Intentionally once per mount; Retry calls startAnalysis again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [callId]);
 
   // Listen for status updates
@@ -80,12 +90,16 @@ function ProcessingContent() {
       const status = data.analysisStatus as AnalysisStatus;
       setAnalysisStatus(status);
 
-      if (status === 'failed') {
+      if (status === 'transcribing' || status === 'analyzing' || status === 'pending') {
+        retryingRef.current = false;
+        setFailed(false);
+      } else if (status === 'failed' && !retryingRef.current) {
         setFailed(true);
         setFailMessage('Analysis failed on server');
       }
 
       if (status === 'complete') {
+        retryingRef.current = false;
         setTimeout(() => {
           router.push(`/history/${callId}`);
         }, 2000);
@@ -183,15 +197,24 @@ function ProcessingContent() {
           </div>
         </div>
 
-        <div className="text-center mt-6">
+        <div className="text-center mt-6 flex flex-col items-center gap-3">
+          {(failed || timedOut) && (
+            <button
+              type="button"
+              onClick={startAnalysis}
+              className="px-6 py-2 bg-blue-500 text-white font-semibold rounded-xl hover:bg-blue-600 transition"
+            >
+              Retry analysis
+            </button>
+          )}
           <button
-            onClick={() => router.push('/partners')}
+            onClick={() => router.push(failed || timedOut ? '/history' : '/partners')}
             className={failed || timedOut
-              ? "px-6 py-2 bg-blue-500 text-white font-semibold rounded-xl hover:bg-blue-600 transition"
+              ? "text-sm text-gray-400 hover:text-gray-600 transition"
               : "text-sm text-gray-400 hover:text-gray-600 transition"
             }
           >
-            {failed || timedOut ? 'Back to Partners' : "Skip - I'll check the report later"}
+            {failed || timedOut ? 'Back to History' : "Skip - I'll check the report later"}
           </button>
         </div>
       </div>
