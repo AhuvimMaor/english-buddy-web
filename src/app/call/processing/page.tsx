@@ -6,6 +6,7 @@ import { doc, onSnapshot } from 'firebase/firestore';
 import { db, auth } from '@/lib/firebase';
 import { AnalysisStatus } from '@/types';
 import { requestAnalysis } from '@/lib/analyzeClient';
+import { shouldAutoStartAnalysis } from '@/lib/analysisStatus';
 
 const STEPS = [
   { key: 'pending', label: 'Uploading recording', icon: '📤' },
@@ -23,6 +24,7 @@ function ProcessingContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const callId = searchParams.get('callId') || '';
+  const startParam = searchParams.get('start');
   const [analysisStatus, setAnalysisStatus] = useState<AnalysisStatus>('pending');
   const [failed, setFailed] = useState(false);
   const [failMessage, setFailMessage] = useState('');
@@ -31,12 +33,14 @@ function ProcessingContent() {
   const retryingRef = useRef(false);
 
   // The route requires a Firebase ID token and checks the user is in the call.
-  const startAnalysis = () => {
+  const startAnalysis = ({ resetUi = true }: { resetUi?: boolean } = {}) => {
     if (!callId) return;
     retryingRef.current = true;
-    setFailed(false);
-    setFailMessage('');
-    setTimedOut(false);
+    if (resetUi) {
+      setFailed(false);
+      setFailMessage('');
+      setTimedOut(false);
+    }
 
     const waitForUser = new Promise<string>((resolve, reject) => {
       if (auth.currentUser) {
@@ -68,16 +72,18 @@ function ProcessingContent() {
       });
   };
 
-  // Trigger analysis API. The request can run for several minutes on a long
-  // call, so the Firestore listener below is the source of truth for
-  // progress/completion — we only surface *definitive* errors from here.
+  // Auto-start only when hang-up navigates here with start=1.
+  // Opening a processing/failed row from History must not POST /api/analyze
+  // (that costs an OpenAI run); the user starts it with Retry / Start analysis.
   useEffect(() => {
     if (!callId || triggeredRef.current) return;
+    if (!shouldAutoStartAnalysis(startParam)) return;
     triggeredRef.current = true;
-    startAnalysis();
-    // Intentionally once per mount; Retry calls startAnalysis again.
+    // Defer so we don't call setState synchronously inside this effect.
+    const t = window.setTimeout(() => startAnalysis({ resetUi: false }), 0);
+    return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [callId]);
+  }, [callId, startParam]);
 
   // Listen for status updates
   useEffect(() => {
@@ -198,13 +204,13 @@ function ProcessingContent() {
         </div>
 
         <div className="text-center mt-6 flex flex-col items-center gap-3">
-          {(failed || timedOut) && (
+          {(failed || timedOut || (analysisStatus === 'pending' && !shouldAutoStartAnalysis(startParam))) && (
             <button
               type="button"
-              onClick={startAnalysis}
+              onClick={() => startAnalysis()}
               className="px-6 py-2 bg-blue-500 text-white font-semibold rounded-xl hover:bg-blue-600 transition"
             >
-              Retry analysis
+              {failed || timedOut ? 'Retry analysis' : 'Start analysis'}
             </button>
           )}
           <button

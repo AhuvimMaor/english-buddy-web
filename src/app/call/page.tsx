@@ -11,6 +11,7 @@ import { chunkObjectPath, chunkPrefix, extFromMime } from '@/lib/recording';
 import { withRetry } from '@/lib/retry';
 import { LiveCaptioner } from '@/lib/liveCaptions';
 import { useCaptions } from '@/hooks/useCaptions';
+import { reduceCallUiStatus, type CallUiEvent } from '@/lib/callStatus';
 import { LiveCaptions } from '@/components/LiveCaptions';
 import { Capacitor } from '@capacitor/core';
 import { AudioToggle } from '@anuradev/capacitor-audio-toggle';
@@ -26,6 +27,9 @@ function CallContent() {
 
   const [partnerName, setPartnerName] = useState('');
   const [status, setStatus] = useState<'mic' | 'init' | 'ringing' | 'connected' | 'ended'>('mic');
+  const applyStatus = (event: CallUiEvent) => {
+    setStatus((current) => reduceCallUiStatus(current, event));
+  };
   const [duration, setDuration] = useState(0);
   const [muted, setMuted] = useState(false);
   const [speakerOn, setSpeakerOn] = useState(true);
@@ -86,7 +90,7 @@ function CallContent() {
     endingRef.current = true;
     const callId = callIdRef.current;
     const wasConnected = durationRef.current > 0;
-    if (mountedRef.current) setStatus('ended');
+    if (mountedRef.current) applyStatus('call_ended');
     if (timerRef.current) clearInterval(timerRef.current);
 
     try {
@@ -109,7 +113,7 @@ function CallContent() {
     }
 
     if (wasConnected) {
-      router.push(`/call/processing?callId=${callId}`);
+      router.push(`/call/processing?callId=${callId}&start=1`);
     } else {
       router.push('/partners');
     }
@@ -118,7 +122,7 @@ function CallContent() {
   const handleEnd = async () => {
     if (endingRef.current) return;
     endingRef.current = true;
-    if (mountedRef.current) setStatus('ended');
+    if (mountedRef.current) applyStatus('call_ended');
     if (timerRef.current) clearInterval(timerRef.current);
 
     const callId = callIdRef.current;
@@ -152,7 +156,7 @@ function CallContent() {
     }
 
     if (wasConnected) {
-      router.push(`/call/processing?callId=${callId}`);
+      router.push(`/call/processing?callId=${callId}&start=1`);
     } else {
       router.push('/partners');
     }
@@ -257,7 +261,7 @@ function CallContent() {
 
   const initCall = useCallback(async () => {
     if (!firebaseUser || !partnerId) return;
-    if (mountedRef.current) setStatus('init');
+    if (mountedRef.current) applyStatus('init_started');
 
     let cid = callIdRef.current;
     if (!isCallee) {
@@ -301,7 +305,7 @@ function CallContent() {
         disconnectTimerRef.current = undefined;
       }
       if (state === 'connected' && !timerRef.current) {
-        setStatus('connected');
+        applyStatus('peer_connected');
         chunkUploadsRef.current = [];
         anyChunkUploadedRef.current = false;
         rtc.onChunk = (blob, index, mime) => {
@@ -361,8 +365,11 @@ function CallContent() {
 
     if (!isCallee) {
       await rtc.createOffer();
-      if (mountedRef.current) setStatus('ringing');
+      if (mountedRef.current) applyStatus('waiting_for_peer');
     } else {
+      // Set ringing immediately. The Firestore write is async and can finish
+      // after ICE is already up; applyStatus will not roll back from connected.
+      if (mountedRef.current) applyStatus('waiting_for_peer');
       try {
         await updateDoc(doc(db, 'calls', cid), {
           status: 'active',
@@ -371,7 +378,6 @@ function CallContent() {
       } catch (err) {
         console.error('[Call] Failed to update call status:', err);
       }
-      if (mountedRef.current) setStatus('ringing');
     }
   }, [firebaseUser, partnerId, callId, isCallee]); // eslint-disable-line react-hooks/exhaustive-deps
 
