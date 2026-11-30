@@ -8,6 +8,7 @@ import { useEffect, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { Report, TranscriptLine } from '@/types';
 import { tokenizeCaption } from '@/lib/hebrew';
+import { formatCallDuration } from '@/lib/duration';
 
 function ScoreRing({ score }: { score: number | null }) {
   const s = score || 0;
@@ -173,7 +174,7 @@ export default function ReportPage() {
         <div className="text-center mb-6 animate-fade-in-up">
           <ScoreRing score={report.fluencyScore} />
           <p className="text-sm text-[var(--text-muted)] mt-3">
-            {Math.floor(report.callDuration / 60)} min conversation
+            {formatCallDuration(report.callDuration)} conversation
           </p>
         </div>
 

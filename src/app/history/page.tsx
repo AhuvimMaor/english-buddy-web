@@ -2,14 +2,19 @@
 
 import { useAuthContext } from '@/components/AuthProvider';
 import { NavBar } from '@/components/NavBar';
-import { db } from '@/lib/firebase';
+import { db, auth } from '@/lib/firebase';
 import { collection, query, where, limit, onSnapshot, doc, getDoc } from 'firebase/firestore';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Call } from '@/types';
+import { formatCallDuration } from '@/lib/duration';
+import { analysisStatusLabel, isAnalysisComplete, isAnalysisRetryable } from '@/lib/analysisStatus';
+import { requestAnalysis } from '@/lib/analyzeClient';
 
 function CallItem({ call, userId, index }: { call: Call; userId: string; index: number }) {
   const [partnerName, setPartnerName] = useState('');
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState('');
   const router = useRouter();
   const isOutgoing = call.callerId === userId;
   const partnerId = isOutgoing ? call.calleeId : call.callerId;
@@ -20,11 +25,10 @@ function CallItem({ call, userId, index }: { call: Call; userId: string; index: 
     }).catch(() => setPartnerName('Partner'));
   }, [partnerId]);
 
-  const duration = call.durationSeconds
-    ? `${Math.floor(call.durationSeconds / 60)}:${(call.durationSeconds % 60).toString().padStart(2, '0')}`
-    : '0:00';
-
-  const hasReport = call.analysisStatus === 'complete';
+  const duration = formatCallDuration(call.durationSeconds);
+  const hasReport = isAnalysisComplete(call.analysisStatus);
+  const canRetry = isAnalysisRetryable(call.analysisStatus);
+  const statusLabel = analysisStatusLabel(call.analysisStatus);
 
   const timeAgo = call.endedAt?.seconds
     ? getTimeAgo(call.endedAt.seconds * 1000)
@@ -42,12 +46,39 @@ function CallItem({ call, userId, index }: { call: Call; userId: string; index: 
     return new Date(ms).toLocaleDateString();
   }
 
+  const openCall = () => {
+    if (hasReport) router.push(`/history/${call.id}`);
+    else router.push(`/call/processing?callId=${call.id}`);
+  };
+
+  const handleRetry = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const user = auth.currentUser;
+    if (!user || retrying) return;
+    setRetrying(true);
+    setRetryError('');
+    try {
+      const token = await user.getIdToken();
+      const result = await requestAnalysis(call.id, token);
+      if (!result.ok && result.status < 502) {
+        setRetryError(result.error || 'Retry failed');
+        return;
+      }
+      router.push(`/call/processing?callId=${call.id}`);
+    } catch (err) {
+      setRetryError(err instanceof Error ? err.message : 'Retry failed');
+    } finally {
+      setRetrying(false);
+    }
+  };
+
   return (
-    <button
-      onClick={() => hasReport && router.push(`/history/${call.id}`)}
-      className={`animate-fade-in-up stagger-${Math.min(index + 1, 5)} w-full bg-white rounded-[var(--radius-md)] p-4 flex items-center gap-4 text-left shadow-[var(--shadow-sm)] border border-gray-50 ${
-        hasReport ? 'hover-lift cursor-pointer' : 'opacity-70'
-      }`}
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={openCall}
+      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openCall(); } }}
+      className={`animate-fade-in-up stagger-${Math.min(index + 1, 5)} w-full bg-white rounded-[var(--radius-md)] p-4 flex items-center gap-4 text-left shadow-[var(--shadow-sm)] border border-gray-50 hover-lift cursor-pointer`}
     >
       <div className={`w-12 h-12 rounded-full flex items-center justify-center text-white font-bold ${
         hasReport
@@ -59,9 +90,22 @@ function CallItem({ call, userId, index }: { call: Call; userId: string; index: 
       <div className="flex-1">
         <p className="font-semibold text-[var(--text-primary)] text-[15px]">{partnerName || '...'}</p>
         <p className="text-xs text-[var(--text-muted)] mt-0.5">
-          {duration} · {hasReport ? '✅ Report ready' : '⏳ Processing...'}{timeAgo ? ` · ${timeAgo}` : ''}
+          {duration} · {call.analysisStatus === 'failed' ? '❌' : hasReport ? '✅' : '⏳'} {statusLabel}{timeAgo ? ` · ${timeAgo}` : ''}
         </p>
+        {retryError && (
+          <p className="text-xs text-[var(--accent-coral)] mt-1">{retryError}</p>
+        )}
       </div>
+      {canRetry && (
+        <button
+          type="button"
+          onClick={handleRetry}
+          disabled={retrying}
+          className="flex-shrink-0 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--accent-blue)] text-white hover:opacity-90 disabled:opacity-50"
+        >
+          {retrying ? 'Retrying...' : 'Retry'}
+        </button>
+      )}
       {hasReport && (
         <div className="text-[var(--accent-blue)]">
           <svg width="20" height="20" fill="currentColor" viewBox="0 0 24 24">
@@ -69,7 +113,7 @@ function CallItem({ call, userId, index }: { call: Call; userId: string; index: 
           </svg>
         </div>
       )}
-    </button>
+    </div>
   );
 }
 
