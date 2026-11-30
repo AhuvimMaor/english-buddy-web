@@ -3,6 +3,7 @@ import {
   collection, addDoc, onSnapshot, serverTimestamp,
 } from 'firebase/firestore';
 import { CHUNK_TIMESLICE_MS } from './recording';
+import { isRtcConnected } from './callStatus';
 
 // Production should set NEXT_PUBLIC_TURN_* to a TURN server you control. The
 // public openrelay fallback is shared, rate limited and meant for development.
@@ -102,7 +103,7 @@ export class WebRTCCall {
 
     this.pc.oniceconnectionstatechange = () => {
       console.log('[WebRTC] ICE state:', this.pc.iceConnectionState);
-      if ((this.pc.iceConnectionState === 'connected' || this.pc.iceConnectionState === 'completed') && !notifiedConnected) {
+      if (isRtcConnected(this.pc.iceConnectionState, this.pc.connectionState) && !notifiedConnected) {
         notifiedConnected = true;
         this.onConnectionState?.('connected');
       }

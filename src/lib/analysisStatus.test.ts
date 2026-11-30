@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { analysisStatusLabel, isAnalysisRetryable, isAnalysisComplete } from './analysisStatus';
+import { analysisStatusLabel, isAnalysisRetryable, isAnalysisComplete, shouldAutoStartAnalysis } from './analysisStatus';
 
 describe('analysisStatusLabel', () => {
   it('distinguishes a failed call from one still processing', () => {
@@ -25,5 +25,16 @@ describe('isAnalysisComplete', () => {
   it('is true only for a finished report', () => {
     expect(isAnalysisComplete('complete')).toBe(true);
     expect(isAnalysisComplete('failed')).toBe(false);
+  });
+});
+
+describe('shouldAutoStartAnalysis', () => {
+  it('is true only for the explicit hang-up start=1 flag', () => {
+    expect(shouldAutoStartAnalysis('1')).toBe(true);
+    expect(shouldAutoStartAnalysis(null)).toBe(false);
+    expect(shouldAutoStartAnalysis(undefined)).toBe(false);
+    expect(shouldAutoStartAnalysis('')).toBe(false);
+    expect(shouldAutoStartAnalysis('true')).toBe(false);
+    expect(shouldAutoStartAnalysis('0')).toBe(false);
   });
 });
