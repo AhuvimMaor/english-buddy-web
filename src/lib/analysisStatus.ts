@@ -14,3 +14,8 @@ export function isAnalysisRetryable(status: AnalysisStatus | null | undefined): 
 export function isAnalysisComplete(status: AnalysisStatus | null | undefined): boolean {
   return status === 'complete';
 }
+
+/** Auto-start POST /api/analyze only when hang-up navigates with start=1. History open must not. */
+export function shouldAutoStartAnalysis(startParam: string | null | undefined): boolean {
+  return startParam === '1';
+}
