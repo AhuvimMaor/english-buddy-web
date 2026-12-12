@@ -4,6 +4,7 @@ import {
 } from 'firebase/firestore';
 import { CHUNK_TIMESLICE_MS } from './recording';
 import { isRtcConnected } from './callStatus';
+import { SpeechActivityMeter } from './speechActivity';
 
 // Production should set NEXT_PUBLIC_TURN_* to a TURN server you control. The
 // public openrelay fallback is shared, rate limited and meant for development.
@@ -43,6 +44,7 @@ export class WebRTCCall {
   private localChunks: Blob[] = [];
   private chunkIndex = 0;
   private recordingStartedAtMs: number | null = null;
+  private speechMeter: SpeechActivityMeter | null = null;
   // Called for each recorded slice so the caller can upload it during the call.
   // Set this before startRecording(); leaving it null preserves the legacy
   // accumulate-and-upload-at-end behaviour.
@@ -225,7 +227,12 @@ export class WebRTCCall {
 
     this.localChunks = [];
     this.chunkIndex = 0;
+    // Provisional values; replaced in onstart, when the recorder's media
+    // timeline (the one Whisper's timestamps use) really begins.
     this.recordingStartedAtMs = Date.now();
+    const meter = new SpeechActivityMeter();
+    this.speechMeter = meter;
+    meter.start(stream, performance.now());
 
     // Record only MY voice (dedicated stream, no echo cancellation = raw quality)
     this.localRecorder = this.createRecorder(stream, this.localChunks);
@@ -242,6 +249,10 @@ export class WebRTCCall {
           this.onChunk(e.data, index, this.localRecorder!.mimeType || 'audio/webm');
         }
       });
+      this.localRecorder.addEventListener('start', () => {
+        this.recordingStartedAtMs = Date.now();
+        meter.setOrigin(performance.now());
+      }, { once: true });
       this.localRecorder.start(CHUNK_TIMESLICE_MS);
       console.log('[WebRTC] Per-speaker recording started (my mic only)');
     }
@@ -250,6 +261,12 @@ export class WebRTCCall {
   // Wall-clock start of this speaker's recording, used to line up both tracks.
   getRecordingStartedAt(): number | null {
     return this.recordingStartedAtMs;
+  }
+
+  // Flattened [start, end, ...] seconds of detected speech relative to the
+  // recording start, or null when it could not be measured (never "silence").
+  getSpeechActivity(): number[] | null {
+    return this.speechMeter ? this.speechMeter.result() : null;
   }
 
   getChunkCount(): number {
@@ -266,6 +283,7 @@ export class WebRTCCall {
   // reading getChunkCount(), otherwise the last slice is lost.
   stopRecording(): Promise<Blob | null> {
     const recorder = this.localRecorder;
+    this.speechMeter?.stop();
     const buildBlob = (): Blob | null => {
       if (this.localChunks.length === 0) return null;
       const mime = recorder?.mimeType || 'audio/webm';
@@ -323,6 +341,7 @@ export class WebRTCCall {
     this.unsubSignaling?.();
     this.localStream?.getTracks().forEach(t => t.stop());
     this.recordingStream?.getTracks().forEach(t => t.stop());
+    this.speechMeter?.stop();
     this.audioContext?.close().catch(() => {});
     this.pc.close();
   }

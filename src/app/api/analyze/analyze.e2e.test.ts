@@ -14,6 +14,10 @@ const h = vi.hoisted(() => {
   const data: Record<string, Record<string, any>> = {};
   const files: Record<string, Buffer> = {};
   const transcriptionBuffers: Buffer[] = [];
+  const transcriptionParams: any[] = [];
+  // Per-recording Whisper responses (keyed by the audio's hex), else a default.
+  const whisperByAudio = new Map<string, any>();
+  const chatPrompts: string[] = [];
   let autoId = 0;
 
   const applyUpdate = (target: any, patch: any) => {
@@ -83,6 +87,9 @@ const h = vi.hoisted(() => {
       for (const k of Object.keys(data)) delete data[k];
       for (const k of Object.keys(files)) delete files[k];
       transcriptionBuffers.length = 0;
+      transcriptionParams.length = 0;
+      whisperByAudio.clear();
+      chatPrompts.length = 0;
     },
   };
 
@@ -108,11 +115,16 @@ const h = vi.hoisted(() => {
     },
   };
 
-  return { db, bucket, transcriptionBuffers };
+  return { db, bucket, transcriptionBuffers, transcriptionParams, whisperByAudio, chatPrompts };
 });
 
 const CANNED_REPORT = {
-  transcript: [{ speaker: 'user', text: 'Hello my friend', corrections: [] }],
+  // In the QA dialogue test below, line 3 is the callee's line and line 1 the
+  // caller's; the server keeps a correction only on the report owner's line.
+  corrections: [
+    { line: 3, wrong: 'doing great', right: 'doing really well', explanation: 'more natural' },
+    { line: 1, wrong: 'Hello', right: 'Hi', explanation: 'informal' },
+  ],
   grammarMistakes: [{ original: 'I go yesterday', corrected: 'I went yesterday', explanation: 'past tense' }],
   hebrewWords: [{ hebrew: 'שלום', english: 'hello', context: 'greeting' }],
   fluencyScore: 6,
@@ -146,8 +158,12 @@ vi.mock('firebase-admin/storage', () => ({
 
 vi.mock('openai', () => {
   const transcriptions = {
-    create: async ({ file }: any) => {
+    create: async (params: any) => {
+      const { file } = params;
       h.transcriptionBuffers.push(file?.__buf);
+      h.transcriptionParams.push({ ...params, file: undefined });
+      const scripted = file?.__buf && h.whisperByAudio.get(file.__buf.toString('hex'));
+      if (scripted) return scripted;
       // Distinct text per track, otherwise the echo filter (rightly) treats
       // two identical simultaneous sentences as one.
       const text = h.transcriptionBuffers.length % 2 === 1 ? 'Hello my friend' : 'Nice to meet you';
@@ -156,7 +172,10 @@ vi.mock('openai', () => {
   };
   const chat = {
     completions: {
-      create: async () => ({ choices: [{ message: { content: JSON.stringify(CANNED_REPORT) } }] }),
+      create: async ({ messages }: any) => {
+        h.chatPrompts.push(messages.map((m: any) => m.content).join('\n---\n'));
+        return { choices: [{ message: { content: JSON.stringify(CANNED_REPORT) } }] };
+      },
     },
   };
   class OpenAIMock {
@@ -242,6 +261,94 @@ describe('analyze pipeline e2e (recorded conversation, mocked OpenAI)', () => {
     const alice = (await h.db.collection('users').doc(callerId).get()).data();
     expect(alice.callCount).toBe(1);
     expect(alice.totalCallMinutes).toBe(2);
+  });
+
+  it('QA dialogue: word timestamps fix turn order, uid fixes You/Buddy, silence lines are dropped', async () => {
+    const callId = 'call-dialogue';
+    const a = 'uidA';
+    const b = 'uidB';
+    const audioA = makeFakeAudio('dialogue-a');
+    const audioB = makeFakeAudio('dialogue-b');
+    h.bucket.__put(chunkObjectPath(callId, a, 0, 'webm'), audioA);
+    h.bucket.__put(chunkObjectPath(callId, b, 0, 'webm'), audioB);
+
+    const w = (start: number, text: string) =>
+      text.split(' ').map((word, i) => ({ word, start: start + i * 0.3, end: start + i * 0.3 + 0.25 }));
+    const meta = { avg_logprob: -0.2, no_speech_prob: 0.02, compression_ratio: 1.1 };
+    // Whisper's real quirk: the first segment after silence starts at 0.0.
+    h.whisperByAudio.set(audioA.toString('hex'), {
+      text: '...',
+      segments: [
+        { start: 0, end: 4.9, text: ' Hello. How are you doing today?', ...meta },
+        { start: 15.6, end: 19.4, text: ' I am good too.', ...meta },
+        // Invented on the silent tail (no speech activity there).
+        { start: 20, end: 21, text: ' Come campus to see us', ...meta },
+        { start: 21, end: 22, text: ' Ok', ...meta },
+        { start: 22, end: 23, text: ' See you there', ...meta },
+      ],
+      words: [...w(2.0, 'Hello How are you doing today'), ...w(15.6, 'I am good too'), ...w(20, 'Come campus to see us'), ...w(21, 'Ok'), ...w(22, 'See you there')],
+    });
+    h.whisperByAudio.set(audioB.toString('hex'), {
+      text: '...',
+      segments: [{ start: 0, end: 12.1, text: ' I am doing great, thank you.', ...meta }],
+      words: w(8.4, 'I am doing great thank you'),
+    });
+
+    h.db.__seed('calls', callId, {
+      callerId: a,
+      calleeId: b,
+      durationSeconds: 30,
+      analysisStatus: 'pending',
+      [`recordingChunkPrefix_${a}`]: chunkPrefix(callId, a),
+      [`recordingChunkPrefix_${b}`]: chunkPrefix(callId, b),
+      // A started recording 0.219s after B.
+      [`recordingStartedAt_${a}`]: 1797108796406,
+      [`recordingStartedAt_${b}`]: 1797108796187,
+      [`speechActivity_${a}`]: [2.0, 4.9, 15.6, 19.4],
+      [`speechActivity_${b}`]: [8.4, 12.1],
+    });
+    // Identical display names must not matter.
+    h.db.__seed('users', a, { displayName: 'Maor' });
+    h.db.__seed('users', b, { displayName: 'Maor' });
+
+    const res = await POST(makeReq(callId, false, false, a));
+    expect(res.status).toBe(200);
+
+    // Whisper was asked for word + segment timestamps.
+    expect(h.transcriptionParams[0].timestamp_granularities).toEqual(['word', 'segment']);
+    expect(h.transcriptionParams[0].response_format).toBe('verbose_json');
+
+    const call = (await h.db.collection('calls').doc(callId).get()).data();
+    expect(call.transcription.split('\n')).toEqual([
+      '[Maor]: Hello.',
+      '[Maor]: How are you doing today?',
+      '[Maor]: I am doing great, thank you.',
+      '[Maor]: I am good too.',
+    ]);
+
+    const reports = h.db.__all('reports') as any[];
+    const repA = reports.find((r) => r.userId === a);
+    const repB = reports.find((r) => r.userId === b);
+    const expectedTexts = ['Hello.', 'How are you doing today?', 'I am doing great, thank you.', 'I am good too.'];
+    expect(repA.transcript.map((l: any) => l.text)).toEqual(expectedTexts);
+    expect(repA.transcript.map((l: any) => l.speaker)).toEqual(['user', 'user', 'partner', 'user']);
+    expect(repB.transcript.map((l: any) => l.speaker)).toEqual(['partner', 'partner', 'user', 'partner']);
+
+    // Indexed corrections: line 1 (A's) is kept only in A's report, line 3
+    // (B's) only in B's report; partner-line corrections are dropped.
+    expect(repA.transcript.map((l: any) => l.corrections)).toEqual([
+      [{ wrong: 'Hello', right: 'Hi', explanation: 'informal' }], null, null, null,
+    ]);
+    expect(repB.transcript.map((l: any) => l.corrections)).toEqual([
+      null, null, [{ wrong: 'doing great', right: 'doing really well', explanation: 'more natural' }], null,
+    ]);
+
+    // The prompt uses fixed roles, not names, and no learner guessing.
+    const promptB = h.chatPrompts.find((p) => p.includes('L3 [LEARNER]: I am doing great'));
+    expect(promptB).toBeDefined();
+    expect(promptB).toContain('L1 [PARTNER]: Hello.');
+    expect(h.chatPrompts[0]).not.toMatch(/Identify which speaker is the LEARNER/);
+    expect(h.chatPrompts[0]).not.toContain('Maor');
   });
 
   it('still analyzes a legacy single-file recording (backward compatible)', async () => {

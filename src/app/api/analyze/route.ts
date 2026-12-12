@@ -5,7 +5,16 @@ import { getAdminDb, getAdminBucket } from '@/lib/server/admin';
 import { authenticate, isParticipant } from '@/lib/server/auth';
 import { rateLimit } from '@/lib/server/rateLimit';
 import { mergeHebrewWords } from '@/lib/vocabulary';
-import { mergeSegments, computeOffsets, dedupeTranscriptLines } from '@/lib/transcript';
+import {
+  mergeSegments,
+  computeOffsets,
+  parseWhisperVerbose,
+  prepareTrack,
+  type Segment,
+  type WhisperWord,
+} from '@/lib/transcript';
+import { parseSpeechActivity, type SpeechInterval } from '@/lib/speechActivity';
+import { buildReportLines, formatLinesForPrompt, attachCorrections } from '@/lib/reportLines';
 import {
   resolveRecording,
   sortChunkFilesByIndex,
@@ -19,13 +28,7 @@ function getOpenAI() {
   return new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 }
 
-interface TranscriptSegment {
-  start: number;
-  end: number;
-  text: string;
-}
-
-async function transcribeBuffer(buffer: Buffer, ext: string): Promise<TranscriptSegment[]> {
+async function transcribeBuffer(buffer: Buffer, ext: string): Promise<{ segments: Segment[]; words: WhisperWord[] }> {
   if (buffer.length > WHISPER_MAX_BYTES) {
     throw new Error(`Recording exceeds Whisper ${WHISPER_MAX_BYTES} byte limit (${buffer.length})`);
   }
@@ -37,7 +40,9 @@ async function transcribeBuffer(buffer: Buffer, ext: string): Promise<Transcript
     file: audioFile,
     model: 'whisper-1',
     response_format: 'verbose_json',
-    timestamp_granularities: ['segment'],
+    // Word timestamps: Whisper stretches the first segment after silence back
+    // to ~0.0, so turn order is taken from each sentence's first word instead.
+    timestamp_granularities: ['word', 'segment'],
     // Force English. This is an English-learning app: without it Whisper
     // auto-detects one language per track, picks Hebrew on accented/mixed
     // speech, and drops most of the spoken English. Hebrew words spoken inside
@@ -46,10 +51,37 @@ async function transcribeBuffer(buffer: Buffer, ext: string): Promise<Transcript
     prompt: 'This is an English conversation that might contain mixed Hebrew words like shalom, beseder, sababa, etc.',
   }) as any;
 
-  return (response.segments || [{ start: 0, end: 0, text: response.text }]).map((seg: any) => ({
-    start: seg.start || 0,
-    end: seg.end || 0,
-    text: seg.text.trim()
+  return parseWhisperVerbose(response);
+}
+
+// Diagnostics without conversation text: timings and Whisper confidence only.
+function logTrackDiagnostics(
+  callId: string,
+  role: string,
+  raw: { segments: Segment[]; words: WhisperWord[] },
+  activity: SpeechInterval[] | null,
+  prepared: ReturnType<typeof prepareTrack>
+) {
+  const r2 = (n: number | undefined) => (typeof n === 'number' ? Math.round(n * 100) / 100 : null);
+  const dropReasons: Record<string, number> = {};
+  for (const d of prepared.dropped) dropReasons[d.reason] = (dropReasons[d.reason] ?? 0) + 1;
+  console.log('[analyze] whisper track', JSON.stringify({
+    callId,
+    role,
+    segments: raw.segments.length,
+    words: raw.words.length,
+    alignedSegments: prepared.aligned,
+    speechActivity: activity ? { intervals: activity.length, firstOnset: r2(activity[0]?.[0]) } : null,
+    kept: prepared.kept.length,
+    dropped: dropReasons,
+    seg: raw.segments.slice(0, 50).map((s) => ({
+      start: r2(s.start),
+      end: r2(s.end),
+      nsp: r2(s.noSpeechProb),
+      lp: r2(s.avgLogprob),
+      cr: r2(s.compressionRatio),
+      nWords: s.text.split(/\s+/).filter(Boolean).length,
+    })),
   }));
 }
 
@@ -83,48 +115,45 @@ async function loadRecording(bucket: any, res: ResolvedRecording): Promise<{ buf
   throw new Error('No recording to load');
 }
 
-const SYSTEM_PROMPT = `You are an English language tutor for Hebrew speakers. You will receive a transcription of a conversation with speaker labels (Speaker 1, Speaker 2, etc).
-Note: The transcription might be slightly inaccurate or phonetic if the speakers mixed Hebrew and English, because the STT model might try to transcribe Hebrew words with English letters.
+const SYSTEM_PROMPT = `You are an English language tutor for Hebrew speakers. You will receive a numbered transcript of a conversation between two people.
+Every line looks like "L<number> [LEARNER]: <text>" or "L<number> [PARTNER]: <text>".
 
-IMPORTANT RULES:
-- Identify which speaker is the LEARNER (uses Hebrew words, makes grammar mistakes, less fluent) and which is the PARTNER (more fluent, helps/corrects)
-- Label the learner as "user" and the helper as "partner" in your output
-- The transcription has real speaker diarization - trust the speaker labels for who said what
-- If you see gibberish English that sounds like Hebrew (e.g., "ma kore", "beseder", "toda"), interpret it as Hebrew.
-- CRITICAL: Do NOT just translate Hebrew words. You MUST actively identify and correct poor English grammar, wrong syntax, incorrect verb tenses, awkward phrasing, and missing prepositions (e.g., "I am going to home" -> "I am going home", "I didn't went" -> "I didn't go"). 
+FIXED ROLES (do not guess, do not swap):
+- [LEARNER] lines were said by the person this report is for. [PARTNER] lines were said by the other person.
+- The roles come from separate microphone recordings and are always correct, even if the PARTNER makes more mistakes or the LEARNER sounds fluent.
+- Give feedback ONLY on [LEARNER] lines. Never correct, score, or collect words from [PARTNER] lines.
 
-Produce a JSON report with:
+Note: The transcription might be slightly inaccurate or phonetic if the speakers mixed Hebrew and English, because the STT model might try to transcribe Hebrew words with English letters. If you see gibberish English that sounds like Hebrew (e.g., "ma kore", "beseder", "toda"), interpret it as Hebrew.
+CRITICAL: Do NOT just translate Hebrew words. You MUST actively identify and correct poor English grammar, wrong syntax, incorrect verb tenses, awkward phrasing, and missing prepositions (e.g., "I am going to home" -> "I am going home", "I didn't went" -> "I didn't go").
 
-1. transcript: array of {speaker: "user"|"partner", text: string, corrections: array|null}
-   - CRITICAL: DO NOT GROUP BY SPEAKER. You MUST maintain the EXACT chronological, alternating order of the original conversation.
-   - Break each speaker's text into INDIVIDUAL SENTENCES. Each sentence = separate entry.
-   - Alternate between speakers exactly as they spoke to recreate the natural back-and-forth conversation flow.
-   - Map the learner to "user" and helper to "partner"
-   - IMPORTANT: When user mixes Hebrew words within English, keep them INLINE using Hebrew letters
-   - "corrections" is an array of {wrong: string, right: string, explanation: string} - ONLY the specific wrong word/phrase
-   - For Hebrew words inline: {wrong: "מצגת", right: "presentation", explanation: "Hebrew word"}
-   - For grammar and syntax errors: {wrong: "more better", right: "better", explanation: "grammar/syntax correction"}
-   - For correct lines or partner lines: corrections should be null or empty array
+Produce a JSON object with:
+
+1. corrections: array of {line: number, wrong: string, right: string, explanation: string, hebrew?: string}
+   - "line" is the L-number of a [LEARNER] line.
+   - "wrong" MUST be copied EXACTLY from that line's text: ONLY the specific wrong word/phrase.
+   - For a Hebrew word written in English letters (e.g. "beseder"): wrong = the text exactly as it appears in the line, hebrew = the word in Hebrew letters (בסדר), right = the English word the learner should have said, explanation = "Hebrew word".
+   - For grammar and syntax errors: {line, wrong: "more better", right: "better", explanation: "grammar/syntax correction"}
+   - Do not include corrections for [PARTNER] lines or for correct lines.
 
 2. grammarMistakes: array of {original, corrected, explanation}
-   - Must comprehensively capture all ENGLISH grammar mistakes, syntax errors, and awkward phrasings from the learner. DO NOT limit this to just translated Hebrew words.
+   - Must comprehensively capture all ENGLISH grammar mistakes, syntax errors, and awkward phrasings from the [LEARNER] lines. DO NOT limit this to just translated Hebrew words.
 
 3. hebrewWords: array of {hebrew, english, context}
-   - List EVERY Hebrew word or phrase the learner said, once each. This becomes the learner's study table, so do not skip any.
+   - List EVERY Hebrew word or phrase the LEARNER said, once each. This becomes the learner's study table, so do not skip any.
    - "hebrew" MUST be in Hebrew letters (תודה not "toda"). Convert transliterated Hebrew to Hebrew script.
    - "english" is the natural English translation the learner should have said
    - "context" is the learner's full sentence where the word was used
 
-4. fluencyScore: number 1-10
+4. fluencyScore: number 1-10 for the LEARNER
    - CRITICAL: If the learner speaks ONLY or predominantly Hebrew, the fluency score MUST be very low (1, 2, or 3 max) regardless of how fluent their Hebrew is.
    - Do NOT give a score higher than 3 if they don't speak English.
    - Reserve 8-10 ONLY for highly fluent English speakers.
 
-5. summary: 2-3 sentences encouraging feedback
+5. summary: 2-3 sentences encouraging feedback for the LEARNER
 
-6. tips: array of 3 actionable suggestions
+6. tips: array of 3 actionable suggestions for the LEARNER
 
-Output valid JSON only.`;
+Do NOT return the transcript itself. Output valid JSON only.`;
 
 export async function POST(req: NextRequest) {
   try {
@@ -221,39 +250,46 @@ export async function POST(req: NextRequest) {
     const callerName = callerUserDoc.data()?.displayName || 'Caller';
     const calleeName = calleeUserDoc.data()?.displayName || 'Callee';
 
+    const nameOf: Record<string, string> = { [callerId]: callerName, [calleeId]: calleeName };
+    // Merged conversation; `speaker` is the uid of whoever said the line.
+    let merged: Array<{ speaker: string; text: string }>;
     let transcription: string;
 
-    const transcribeSpeaker = async (res: ResolvedRecording): Promise<TranscriptSegment[]> => {
+    // Transcribe one speaker, then time each sentence by its first word,
+    // anchor it on the client's speech-activity timeline (when recorded) and
+    // drop text Whisper invented on silence.
+    const transcribeSpeaker = async (res: ResolvedRecording, uid: string, role: string): Promise<Segment[]> => {
       const { buffer, ext } = await loadRecording(bucket, res);
-      return transcribeBuffer(buffer, ext);
+      const raw = await transcribeBuffer(buffer, ext);
+      const activity = parseSpeechActivity(callData[`speechActivity_${uid}`]);
+      const prepared = prepareTrack(raw.segments, raw.words, activity);
+      logTrackDiagnostics(callId, role, raw, activity, prepared);
+      return prepared.kept;
     };
 
     try {
-      if (callerPresent && calleePresent) {
-        // BEST: Per-speaker recordings - each person's clean mic audio
-        // Parallelize transcription
-        const [callerSegments, calleeSegments] = await Promise.all([
-          transcribeSpeaker(callerRes),
-          transcribeSpeaker(calleeRes)
-        ]);
+      const tracks = await Promise.all(
+        [
+          { uid: callerId, res: callerRes, present: callerPresent, role: 'caller' },
+          { uid: calleeId, res: calleeRes, present: calleePresent, role: 'callee' },
+        ]
+          .filter((t) => t.present)
+          .map(async (t) => ({ uid: t.uid, segments: await transcribeSpeaker(t.res, t.uid, t.role) }))
+      );
 
-        // Put both tracks on one clock (each phone starts recording at a
-        // slightly different moment), sort, and drop echoed duplicates.
-        const offsets = computeOffsets({
-          [callerId]: callData[`recordingStartedAt_${callerId}`],
-          [calleeId]: callData[`recordingStartedAt_${calleeId}`],
-        });
-        const combinedSegments = mergeSegments([
-          { speaker: callerName, segments: callerSegments, offsetSeconds: offsets[callerId] },
-          { speaker: calleeName, segments: calleeSegments, offsetSeconds: offsets[calleeId] },
-        ]);
-        transcription = combinedSegments.map(seg => `[${seg.speaker}]: ${seg.text}`).join('\n');
-      } else {
-        // Fallback: single recording
-        const present = callerPresent ? callerRes : calleeRes;
-        const segments = await transcribeSpeaker(present);
-        transcription = segments.map(seg => seg.text).join('\n');
-      }
+      // Put both tracks on one clock (each phone starts recording at a
+      // slightly different moment), sort, and drop echoed duplicates. Tracks
+      // are keyed by uid, so identical display names can't be mixed up. A
+      // single recording is simply a one-track merge.
+      const offsets = computeOffsets(Object.fromEntries(
+        tracks.map((t) => [t.uid, callData[`recordingStartedAt_${t.uid}`]])
+      ));
+      merged = mergeSegments(tracks.map((t) => ({
+        speaker: t.uid,
+        segments: t.segments,
+        offsetSeconds: tracks.length > 1 ? offsets[t.uid] : 0,
+      })));
+      transcription = merged.map((seg) => `[${nameOf[seg.speaker] ?? 'Speaker'}]: ${seg.text}`).join('\n');
     } catch (e: any) {
       console.error('Transcription failed:', e.message);
       await callRef.update({ analysisStatus: 'failed' });
@@ -278,6 +314,8 @@ export async function POST(req: NextRequest) {
     // Parallelize LLM analysis and report creation
     const analysisResults = await Promise.all(participants.map(async (participant) => {
       try {
+        // Who said what is fixed here, by uid; the model never decides it.
+        const lines = buildReportLines(merged, participant.userId);
         const completion = await getOpenAI().chat.completions.create({
           model: 'gpt-4o',
           response_format: { type: 'json_object' },
@@ -285,21 +323,22 @@ export async function POST(req: NextRequest) {
             { role: 'system', content: SYSTEM_PROMPT },
             {
               role: 'user',
-              content: `Analyze this conversation for "${participant.name}" (the ${participant.role}). Find THEIR grammar mistakes, Hebrew words, and score THEIR fluency. Show the FULL, EXACT conversation in its original alternating chronological order (do NOT group lines by speaker). Add corrections only for their lines.\n\n${transcription}`,
+              content: `This report is for the LEARNER. Find the LEARNER's grammar mistakes and Hebrew words and score the LEARNER's fluency. Reference corrections by line number.\n\n${formatLinesForPrompt(lines)}`,
             },
           ],
         });
 
         const analysis = JSON.parse(completion.choices[0].message.content || '{}');
+        const transcript = attachCorrections(lines, analysis.corrections);
 
         await db.collection('reports').add({
           callId,
           userId: participant.userId,
           partnerId: participant.partnerId,
           callDuration: callData.durationSeconds || 0,
-          transcript: Array.isArray(analysis.transcript) ? dedupeTranscriptLines(analysis.transcript) : [],
+          transcript,
           grammarMistakes: analysis.grammarMistakes || [],
-          hebrewWords: mergeHebrewWords(analysis),
+          hebrewWords: mergeHebrewWords({ hebrewWords: analysis.hebrewWords, transcript }),
           fluencyScore: analysis.fluencyScore || null,
           summary: analysis.summary || '',
           tips: analysis.tips || [],

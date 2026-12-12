@@ -65,12 +65,14 @@ function CallContent() {
     const fallbackBlob = await rtc.stopRecording(); // resolves after the final slice went through onChunk
     await Promise.allSettled(chunkUploadsRef.current);
 
+    const speechActivity = rtc.getSpeechActivity();
     if (anyChunkUploadedRef.current) {
       await updateDoc(doc(db, 'calls', cid), {
         [`recordingChunkPrefix_${uid}`]: chunkPrefix(cid, uid),
         [`recordingChunkCount_${uid}`]: rtc.getChunkCount(),
         [`recordingMime_${uid}`]: recordingMimeRef.current,
         [`recordingStartedAt_${uid}`]: rtc.getRecordingStartedAt(),
+        ...(speechActivity ? { [`speechActivity_${uid}`]: speechActivity } : {}),
       });
       console.log('[Call] Chunked recording finalized:', rtc.getChunkCount(), 'chunks');
       return;
@@ -80,7 +82,11 @@ function CallContent() {
       const ext = extFromMime(fallbackBlob.type);
       const myPath = `recordings/${cid}/${uid}.${ext}`;
       await uploadBytes(ref(storage, myPath), fallbackBlob);
-      await updateDoc(doc(db, 'calls', cid), { [`recording_${uid}`]: myPath });
+      await updateDoc(doc(db, 'calls', cid), {
+        [`recording_${uid}`]: myPath,
+        [`recordingStartedAt_${uid}`]: rtc.getRecordingStartedAt(),
+        ...(speechActivity ? { [`speechActivity_${uid}`]: speechActivity } : {}),
+      });
       console.log('[Call] Single-file recording uploaded (fallback):', myPath);
     }
   };
