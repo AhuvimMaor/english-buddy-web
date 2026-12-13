@@ -11,6 +11,14 @@ service cloud.firestore {
         (call.callerId == request.auth.uid || call.calleeId == request.auth.uid);
     }
 
+    // A speaker's speech-activity timeline: a flat [start, end, ...] list of
+    // seconds, at most 200 intervals (400 numbers), so the call doc stays small.
+    function validSpeechActivity(uid) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['speechActivity_' + uid]) ||
+        (request.resource.data['speechActivity_' + uid] is list &&
+         request.resource.data['speechActivity_' + uid].size() <= 400);
+    }
+
     match /users/{userId} {
       allow read: if signedIn();
       allow create: if signedIn() && request.auth.uid == userId;
@@ -37,8 +45,10 @@ service cloud.firestore {
           'recordingChunkCount_' + request.auth.uid,
           'recordingMime_' + request.auth.uid,
           'recordingStartedAt_' + request.auth.uid,
-          'recording_' + request.auth.uid
-        ]);
+          'recording_' + request.auth.uid,
+          'speechActivity_' + request.auth.uid
+        ]) &&
+        validSpeechActivity(request.auth.uid);
 
       match /signaling/{sigId} {
         allow read: if isParticipant(get(/databases/$(database)/documents/calls/$(callId)).data);
