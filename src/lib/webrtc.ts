@@ -314,7 +314,7 @@ export class WebRTCCall {
     });
   }
 
-  // The cloned mic stream used for recording; shared with live captions.
+  // The cloned mic stream used for recording.
   getRecordingStream(): MediaStream | null {
     return this.recordingStream || this.localStream;
   }
