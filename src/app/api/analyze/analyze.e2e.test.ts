@@ -18,6 +18,13 @@ const h = vi.hoisted(() => {
   // Per-recording Whisper responses (keyed by the audio's hex), else a default.
   const whisperByAudio = new Map<string, any>();
   const chatPrompts: string[] = [];
+  // Per-utterance path: decode() stands in for ffmpeg (default: not installed),
+  // utterance() answers each gpt-4o-transcribe request.
+  const utteranceCalls: any[] = [];
+  const ctl: { decode: (buf: Buffer, ext: string) => Promise<Buffer>; utterance: (wav: Buffer, params: any) => any } = {
+    decode: async () => { throw new Error('ffmpeg binary not found (mock)'); },
+    utterance: () => ({ text: '' }),
+  };
   let autoId = 0;
 
   const applyUpdate = (target: any, patch: any) => {
@@ -90,6 +97,9 @@ const h = vi.hoisted(() => {
       transcriptionParams.length = 0;
       whisperByAudio.clear();
       chatPrompts.length = 0;
+      utteranceCalls.length = 0;
+      ctl.decode = async () => { throw new Error('ffmpeg binary not found (mock)'); };
+      ctl.utterance = () => ({ text: '' });
     },
   };
 
@@ -115,7 +125,7 @@ const h = vi.hoisted(() => {
     },
   };
 
-  return { db, bucket, transcriptionBuffers, transcriptionParams, whisperByAudio, chatPrompts };
+  return { db, bucket, transcriptionBuffers, transcriptionParams, whisperByAudio, chatPrompts, utteranceCalls, ctl };
 });
 
 const CANNED_REPORT = {
@@ -156,10 +166,19 @@ vi.mock('firebase-admin/storage', () => ({
   getStorage: () => ({ bucket: () => h.bucket }),
 }));
 
+vi.mock('@/lib/server/audioCut', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/server/audioCut')>();
+  return { ...actual, decodeToPcm16k: (buf: Buffer, ext: string) => h.ctl.decode(buf, ext) };
+});
+
 vi.mock('openai', () => {
   const transcriptions = {
     create: async (params: any) => {
       const { file } = params;
+      if (params.model === 'gpt-4o-transcribe') {
+        h.utteranceCalls.push({ ...params, file: undefined });
+        return h.ctl.utterance(file.__buf, params);
+      }
       h.transcriptionBuffers.push(file?.__buf);
       h.transcriptionParams.push({ ...params, file: undefined });
       const scripted = file?.__buf && h.whisperByAudio.get(file.__buf.toString('hex'));
@@ -263,7 +282,7 @@ describe('analyze pipeline e2e (recorded conversation, mocked OpenAI)', () => {
     expect(alice.totalCallMinutes).toBe(2);
   });
 
-  it('QA dialogue: word timestamps fix turn order, uid fixes You/Buddy, silence lines are dropped', async () => {
+  it('QA dialogue (full-track path, ffmpeg unavailable): word timestamps fix order, uid fixes You/Buddy, silence dropped', async () => {
     const callId = 'call-dialogue';
     const a = 'uidA';
     const b = 'uidB';
@@ -315,6 +334,8 @@ describe('analyze pipeline e2e (recorded conversation, mocked OpenAI)', () => {
     expect(res.status).toBe(200);
 
     // Whisper was asked for word + segment timestamps.
+    expect(h.utteranceCalls).toHaveLength(0); // ffmpeg missing -> graceful fallback
+    expect(h.transcriptionParams[0].model).toBe('whisper-1');
     expect(h.transcriptionParams[0].timestamp_granularities).toEqual(['word', 'segment']);
     expect(h.transcriptionParams[0].response_format).toBe('verbose_json');
 
@@ -349,6 +370,117 @@ describe('analyze pipeline e2e (recorded conversation, mocked OpenAI)', () => {
     expect(promptB).toContain('L1 [PARTNER]: Hello.');
     expect(h.chatPrompts[0]).not.toMatch(/Identify which speaker is the LEARNER/);
     expect(h.chatPrompts[0]).not.toContain('Maor');
+  });
+
+  it('per-utterance path: no forced language, Hebrew preserved, ordered, uid attribution, Hebrew in Words to Learn', async () => {
+    const callId = 'call-utterance';
+    const a = 'uidA';
+    const b = 'uidB';
+    const audioA = makeFakeAudio('utt-a');
+    const audioB = makeFakeAudio('utt-b');
+    h.bucket.__put(chunkObjectPath(callId, a, 0, 'webm'), audioA);
+    h.bucket.__put(chunkObjectPath(callId, b, 0, 'webm'), audioB);
+
+    // "ffmpeg": 40s of PCM whose samples encode track (1000/2000) + second.
+    h.ctl.decode = async (buf: Buffer) => {
+      const base = buf.equals(audioA) ? 1000 : 2000;
+      const pcm = Buffer.alloc(40 * 16000 * 2);
+      for (let i = 0; i < 40 * 16000; i++) pcm.writeInt16LE(base + Math.floor(i / 16000), i * 2);
+      return pcm;
+    };
+    const said: Record<string, string> = {
+      '1000:1': 'Hello. How are you doing today?',
+      '2000:8': 'I am doing great, thank you.',
+      '1000:15': 'I went to the מכולת to buy חלב.',
+      '2000:22': 'I plan to read a book.',
+    };
+    h.ctl.utterance = (wav: Buffer) => {
+      const v = wav.readInt16LE(44);
+      return { text: said[(v >= 2000 ? 2000 : 1000) + ':' + (v % 1000)] ?? '' };
+    };
+
+    h.db.__seed('calls', callId, {
+      callerId: a,
+      calleeId: b,
+      durationSeconds: 30,
+      analysisStatus: 'pending',
+      [`recordingChunkPrefix_${a}`]: chunkPrefix(callId, a),
+      [`recordingChunkPrefix_${b}`]: chunkPrefix(callId, b),
+      [`recordingStartedAt_${a}`]: 1797108796406,
+      [`recordingStartedAt_${b}`]: 1797108796187,
+      [`speechActivity_${a}`]: [2.0, 4.9, 15.6, 19.4],
+      [`speechActivity_${b}`]: [8.4, 12.1, 22.9, 26.6],
+    });
+    h.db.__seed('users', a, { displayName: 'Maor' });
+    h.db.__seed('users', b, { displayName: 'Maor' });
+
+    const res = await POST(makeReq(callId, false, false, a));
+    expect(res.status).toBe(200);
+
+    // Four utterances, each its own request, none forcing a language, and the
+    // full-track Whisper path never ran.
+    expect(h.utteranceCalls).toHaveLength(4);
+    expect(h.utteranceCalls.every((c) => c.language === undefined)).toBe(true);
+    expect(h.utteranceCalls.every((c) => /Hebrew letters/.test(c.prompt))).toBe(true);
+    expect(h.transcriptionParams).toHaveLength(0);
+
+    const call = (await h.db.collection('calls').doc(callId).get()).data();
+    expect(call.analysisStatus).toBe('complete');
+    expect(call.transcription).toContain('מכולת');
+    expect(call.transcription.split('\n').map((l: string) => l.replace('[Maor]: ', ''))).toEqual([
+      'Hello.',
+      'How are you doing today?',
+      'I am doing great, thank you.',
+      'I went to the מכולת to buy חלב.',
+      'I plan to read a book.',
+    ]);
+
+    const reports = h.db.__all('reports') as any[];
+    const repA = reports.find((r) => r.userId === a);
+    const repB = reports.find((r) => r.userId === b);
+    expect(repA.transcript.map((l: any) => l.speaker)).toEqual(['user', 'user', 'partner', 'user', 'partner']);
+    expect(repB.transcript.map((l: any) => l.speaker)).toEqual(['partner', 'partner', 'user', 'partner', 'user']);
+
+    // Hebrew the learner said is in Hebrew letters in the report and in the
+    // Words to Learn list, even though the model's own list only had שלום.
+    expect(repA.transcript[3].text).toContain('מכולת');
+    const hebrew = repA.hebrewWords.map((w: any) => w.hebrew);
+    expect(hebrew).toEqual(expect.arrayContaining(['שלום', 'מכולת', 'חלב']));
+    expect(repB.hebrewWords.map((w: any) => w.hebrew)).not.toContain('מכולת'); // B did not say it
+    const promptA = h.chatPrompts.find((p) => p.includes('[LEARNER]: I went to the'));
+    expect(promptA).toContain('every one MUST get an entry in hebrewWords');
+    expect(promptA).toContain('מכולת, חלב');
+  });
+
+  it('per-utterance path falls back to whisper-1 (no forced language) when gpt-4o-transcribe fails', async () => {
+    const callId = 'call-utt-fallback';
+    const a = 'uidA';
+    const b = 'uidB';
+    const audioA = makeFakeAudio('uf-a');
+    const audioB = makeFakeAudio('uf-b');
+    h.bucket.__put(chunkObjectPath(callId, a, 0, 'webm'), audioA);
+    h.bucket.__put(chunkObjectPath(callId, b, 0, 'webm'), audioB);
+    h.ctl.decode = async () => Buffer.alloc(20 * 16000 * 2);
+    h.ctl.utterance = () => { throw new Error('gpt-4o-transcribe unavailable'); };
+    h.whisperByAudio.clear();
+    h.db.__seed('calls', callId, {
+      callerId: a, calleeId: b, durationSeconds: 20, analysisStatus: 'pending',
+      [`recordingChunkPrefix_${a}`]: chunkPrefix(callId, a),
+      [`recordingChunkPrefix_${b}`]: chunkPrefix(callId, b),
+      [`speechActivity_${a}`]: [2.0, 4.0],
+      [`speechActivity_${b}`]: [8.0, 10.0],
+    });
+    h.db.__seed('users', a, { displayName: 'Alice' });
+    h.db.__seed('users', b, { displayName: 'Bob' });
+    const res = await POST(makeReq(callId, false, false, a));
+    expect(res.status).toBe(200);
+    expect(h.utteranceCalls).toHaveLength(2);
+    // whisper-1 per utterance: verbose_json, segment timestamps, language not forced
+    expect(h.transcriptionParams).toHaveLength(2);
+    expect(h.transcriptionParams.every((p) => p.model === 'whisper-1' && p.language === undefined)).toBe(true);
+    const call = (await h.db.collection('calls').doc(callId).get()).data();
+    expect(call.transcription).toContain('[Alice]:');
+    expect(call.transcription).toContain('[Bob]:');
   });
 
   it('still analyzes a legacy single-file recording (backward compatible)', async () => {
