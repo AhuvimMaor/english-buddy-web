@@ -226,7 +226,7 @@ export default function ReportPage() {
                   {report.hebrewWords.map((w, i) => (
                     <tr key={i} className="border-b border-gray-50 last:border-0 align-top">
                       <td dir="rtl" className="px-4 py-3 text-lg font-bold text-[var(--text-primary)] whitespace-nowrap">{w.hebrew}</td>
-                      <td className="px-4 py-3 font-semibold text-[var(--accent-blue)]">{w.english}</td>
+                      <td className="px-4 py-3 font-semibold text-[var(--accent-blue)]">{w.english || "—"}</td>
                       <td dir="auto" className="px-4 py-3 text-xs text-[var(--text-muted)]">{w.context}</td>
                     </tr>
                   ))}

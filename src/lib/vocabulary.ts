@@ -1,4 +1,4 @@
-import { containsHebrew } from './hebrew';
+import { containsHebrew, extractHebrewWords } from './hebrew';
 import type { HebrewWord, TranscriptLine } from '@/types';
 
 interface AnalysisLike {
@@ -45,4 +45,42 @@ export function mergeHebrewWords(analysis: AnalysisLike): HebrewWord[] {
   }
 
   return [...byHebrew.values()];
+}
+
+// Hebrew words in the learner's own lines, once each, in order of appearance.
+export function collectLearnerHebrew(lines: Array<{ speaker: string; text: string }>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const line of lines) {
+    if (line.speaker !== 'user') continue;
+    for (const w of extractHebrewWords(line.text)) {
+      if (!seen.has(w)) {
+        seen.add(w);
+        out.push(w);
+      }
+    }
+  }
+  return out;
+}
+
+const MAX_BACKFILL = 40;
+
+// Safety net behind the model: any Hebrew word the learner said that is not in
+// the list yet (neither as its own entry nor inside a listed phrase) is added,
+// so the Words to Learn table never misses a Hebrew word that was in the
+// transcript. Its English stays empty when the model gave no translation.
+export function ensureHebrewWords(words: HebrewWord[], lines: Array<{ speaker: string; text: string }>): HebrewWord[] {
+  const out = [...words];
+  const covered = (w: string) => out.some((e) => e.hebrew === w || e.hebrew.split(/\s+/).includes(w));
+  let added = 0;
+  for (const line of lines) {
+    if (line.speaker !== 'user') continue;
+    for (const w of extractHebrewWords(line.text)) {
+      if (added >= MAX_BACKFILL) return out;
+      if (covered(w)) continue;
+      out.push({ hebrew: w, english: '', context: line.text });
+      added++;
+    }
+  }
+  return out;
 }

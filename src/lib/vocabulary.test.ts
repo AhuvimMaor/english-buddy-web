@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mergeHebrewWords } from './vocabulary';
+import { mergeHebrewWords, ensureHebrewWords, collectLearnerHebrew } from './vocabulary';
 
 describe('mergeHebrewWords', () => {
   it('keeps the model word list', () => {
@@ -42,5 +42,39 @@ describe('mergeHebrewWords', () => {
   it('survives garbage input', () => {
     expect(mergeHebrewWords({ hebrewWords: 'nope', transcript: [null, {}] })).toEqual([]);
     expect(mergeHebrewWords({})).toEqual([]);
+  });
+});
+
+describe('collectLearnerHebrew', () => {
+  it('lists Hebrew words from the learner lines only, once each', () => {
+    const lines = [
+      { speaker: 'user', text: 'The toilet, I have קקי. Yes.' },
+      { speaker: 'partner', text: 'Okay, so חברים.' },
+      { speaker: 'user', text: 'אז אני אומר בעברית, קקי.' },
+    ];
+    expect(collectLearnerHebrew(lines)).toEqual(['קקי', 'אז', 'אני', 'אומר', 'בעברית']);
+  });
+});
+
+describe('ensureHebrewWords', () => {
+  const lines = [
+    { speaker: 'user', text: 'I went to the מכולת to buy חלב.' },
+    { speaker: 'partner', text: 'Okay, so חברים.' },
+  ];
+
+  it('adds learner Hebrew words the model skipped, never the partner\'s', () => {
+    const out = ensureHebrewWords([{ hebrew: 'חלב', english: 'milk', context: 'x' }], lines);
+    expect(out.map((w) => w.hebrew)).toEqual(['חלב', 'מכולת']);
+    expect(out[1]).toEqual({ hebrew: 'מכולת', english: '', context: 'I went to the מכולת to buy חלב.' });
+  });
+
+  it('does not duplicate a word already covered by a listed phrase', () => {
+    const out = ensureHebrewWords([{ hebrew: 'מכולת חלב', english: 'grocery milk', context: '' }], lines);
+    expect(out).toHaveLength(1);
+  });
+
+  it('keeps the model list untouched when there is no Hebrew', () => {
+    const words = [{ hebrew: 'תודה', english: 'thanks', context: '' }];
+    expect(ensureHebrewWords(words, [{ speaker: 'user', text: 'Hello there' }])).toEqual(words);
   });
 });

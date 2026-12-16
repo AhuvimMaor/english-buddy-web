@@ -36,11 +36,10 @@ Env vars are listed in `.env.example`. CI (`.github/workflows/ci.yml`) runs type
 **There is no custom server.** Everything is Firebase (Auth, Firestore, Storage) from the browser, plus Next route handlers that use `firebase-admin` (shared setup in `src/lib/server/`):
 
 - `src/app/api/analyze/route.ts`: the analysis pipeline (POST `{callId}`). `force` / `reprocess` are internal-only.
-- `src/app/api/live-caption/route.ts`: transcribes a short audio segment during a call and writes it to `calls/{id}/captions`.
 - `src/app/api/debug/route.ts`: ops inspection and recording download. Closed unless `INTERNAL_API_SECRET` is set and sent as a Bearer token.
 - `src/app/api/health/route.ts`: liveness probe.
 
-All routes except health require `Authorization: Bearer <Firebase ID token>` (or `INTERNAL_API_SECRET`), checked by `authenticate()` / `isParticipant()` in `src/lib/server/auth.ts`. Analyze and live-caption are also rate limited per user (`rateLimit.ts`, in memory).
+All routes except health require `Authorization: Bearer <Firebase ID token>` (or `INTERNAL_API_SECRET`), checked by `authenticate()` / `isParticipant()` in `src/lib/server/auth.ts`. Analyze is also rate limited per user (`rateLimit.ts`, in memory).
 
 ### Call and recording flow (spans several files)
 
@@ -48,7 +47,7 @@ All routes except health require `Authorization: Bearer <Firebase ID token>` (or
 2. `src/lib/webrtc.ts` (`WebRTCCall`) does signaling through the Firestore subcollection `calls/{id}/signaling` (offer, answer, ICE docs). TURN comes from `NEXT_PUBLIC_TURN_*`, falling back to the public openrelay relay (development only).
 3. Each client records **only its own mic**, from a clone of the local stream, with `MediaRecorder` and a 15 s timeslice. Every slice is uploaded to Storage as `recordings/{callId}/{uid}/chunk-NNNNNN.{ext}` while the call runs. On hangup, `finalizeRecording` writes `recordingChunkPrefix_{uid}`, `recordingChunkCount_{uid}` and `recordingMime_{uid}` onto the call doc. If no chunk was uploaded, it falls back to a single `recordings/{callId}/{uid}.{ext}` file. Per-speaker fields are keyed by uid at runtime, so they are not in `Call` in `src/types/index.ts`.
 4. `src/lib/recording.ts` holds the pure helpers shared by client and server (paths, chunk ordering, `resolveRecording`). Keep it free of browser and Firebase imports. `resolveRecording` handles three layouts in order: chunked, per-speaker single file, legacy `recordingPath` / `partnerRecordingPath`.
-5. Live captions: `LiveCaptioner` (`src/lib/liveCaptions.ts`) cuts the mic into ~6 s self-contained segments, skips silent ones, and posts them to `/api/live-caption`. Both users read `calls/{id}/captions` through `useCaptions`. Hebrew words are highlighted by `src/lib/hebrew.ts`.
+5. Speech activity: `SpeechActivityMeter` (`src/lib/speechActivity.ts`) records when each speaker was talking; it is saved as `speechActivity_{uid}` and used by the analyzer to order and filter Whisper segments. (Live captions were removed in Dec 2026; the post-call transcript is the product.)
 6. `/call/processing` calls `POST /api/analyze` and watches `calls/{id}.analysisStatus`. The route transcribes each speaker separately (Whisper `whisper-1`, `language: 'en'`, segment timestamps), merges the segments by `start` time into `[Name]: text` lines, then runs one GPT-4o JSON call per participant. It writes a `reports` doc per participant and increments `callCount` and `totalCallMinutes` (skipped on `reprocess`).
 7. The route takes a Firestore transaction lock (`analysisStatus: transcribing`) and returns 200 "Already processing" for duplicates. It also returns 200 "Waiting for partner recording" until both recordings exist, unless `force` or `reprocess` is set.
 

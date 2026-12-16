@@ -4,7 +4,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { getAdminDb, getAdminBucket } from '@/lib/server/admin';
 import { authenticate, isParticipant } from '@/lib/server/auth';
 import { rateLimit } from '@/lib/server/rateLimit';
-import { mergeHebrewWords } from '@/lib/vocabulary';
+import { mergeHebrewWords, ensureHebrewWords, collectLearnerHebrew } from '@/lib/vocabulary';
 import {
   mergeSegments,
   computeOffsets,
@@ -14,6 +14,8 @@ import {
   type WhisperWord,
 } from '@/lib/transcript';
 import { parseSpeechActivity, type SpeechInterval } from '@/lib/speechActivity';
+import { transcribeByUtterance, UTTERANCE_PROMPT, type UtteranceResult } from '@/lib/utteranceTranscribe';
+import { decodeToPcm16k, sliceToWav, pcmDurationSec, FfmpegUnavailableError } from '@/lib/server/audioCut';
 import { buildReportLines, formatLinesForPrompt, attachCorrections } from '@/lib/reportLines';
 import {
   resolveRecording,
@@ -43,15 +45,43 @@ async function transcribeBuffer(buffer: Buffer, ext: string): Promise<{ segments
     // Word timestamps: Whisper stretches the first segment after silence back
     // to ~0.0, so turn order is taken from each sentence's first word instead.
     timestamp_granularities: ['word', 'segment'],
-    // Force English. This is an English-learning app: without it Whisper
-    // auto-detects one language per track, picks Hebrew on accented/mixed
-    // speech, and drops most of the spoken English. Hebrew words spoken inside
-    // English are still captured inline; the tutor prompt converts them.
+    // Legacy full-track path (calls without a speech-activity timeline, or when
+    // the per-utterance path is unavailable). Forcing English avoids Whisper
+    // locking onto Hebrew for a whole track, but it translates the Hebrew words
+    // a learner mixes in, which is why new calls use per-utterance transcription
+    // with no forced language instead.
     language: 'en',
     prompt: 'This is an English conversation that might contain mixed Hebrew words like shalom, beseder, sababa, etc.',
   }) as any;
 
   return parseWhisperVerbose(response);
+}
+
+// One short utterance, no forced language: mixed English + Hebrew stays as
+// spoken and Hebrew comes back in Hebrew letters (forcing language:'en' made
+// Whisper translate or transliterate every Hebrew word).
+async function transcribeUtterancePrimary(wav: Buffer): Promise<UtteranceResult> {
+  const file = await toFile(wav, 'utterance.wav', { type: 'audio/wav' });
+  const res = await getOpenAI().audio.transcriptions.create({
+    file,
+    model: 'gpt-4o-transcribe',
+    response_format: 'json',
+    prompt: UTTERANCE_PROMPT,
+  }) as any;
+  const text = typeof res?.text === 'string' ? res.text.trim() : '';
+  return { segments: text ? [{ start: 0, end: 0, text }] : [] };
+}
+
+async function transcribeUtteranceFallback(wav: Buffer): Promise<UtteranceResult> {
+  const file = await toFile(wav, 'utterance.wav', { type: 'audio/wav' });
+  const res = await getOpenAI().audio.transcriptions.create({
+    file,
+    model: 'whisper-1',
+    response_format: 'verbose_json',
+    timestamp_granularities: ['segment'],
+    prompt: UTTERANCE_PROMPT,
+  }) as any;
+  return { segments: parseWhisperVerbose(res).segments };
 }
 
 // Diagnostics without conversation text: timings and Whisper confidence only.
@@ -123,6 +153,7 @@ FIXED ROLES (do not guess, do not swap):
 - The roles come from separate microphone recordings and are always correct, even if the PARTNER makes more mistakes or the LEARNER sounds fluent.
 - Give feedback ONLY on [LEARNER] lines. Never correct, score, or collect words from [PARTNER] lines.
 
+Hebrew spoken by anyone is written in Hebrew letters in the transcript (for example "I have קקי"). Keep it exactly as written.
 Note: The transcription might be slightly inaccurate or phonetic if the speakers mixed Hebrew and English, because the STT model might try to transcribe Hebrew words with English letters. If you see gibberish English that sounds like Hebrew (e.g., "ma kore", "beseder", "toda"), interpret it as Hebrew.
 CRITICAL: Do NOT just translate Hebrew words. You MUST actively identify and correct poor English grammar, wrong syntax, incorrect verb tenses, awkward phrasing, and missing prepositions (e.g., "I am going to home" -> "I am going home", "I didn't went" -> "I didn't go").
 
@@ -131,6 +162,7 @@ Produce a JSON object with:
 1. corrections: array of {line: number, wrong: string, right: string, explanation: string, hebrew?: string}
    - "line" is the L-number of a [LEARNER] line.
    - "wrong" MUST be copied EXACTLY from that line's text: ONLY the specific wrong word/phrase.
+   - For a Hebrew word or phrase the LEARNER said in Hebrew letters (e.g. "I have קקי"): wrong = the Hebrew text exactly as it appears in the line, right = the English word or phrase the learner should have said, explanation = "Hebrew word".
    - For a Hebrew word written in English letters (e.g. "beseder"): wrong = the text exactly as it appears in the line, hebrew = the word in Hebrew letters (בסדר), right = the English word the learner should have said, explanation = "Hebrew word".
    - For grammar and syntax errors: {line, wrong: "more better", right: "better", explanation: "grammar/syntax correction"}
    - Do not include corrections for [PARTNER] lines or for correct lines.
@@ -260,8 +292,34 @@ export async function POST(req: NextRequest) {
     // drop text Whisper invented on silence.
     const transcribeSpeaker = async (res: ResolvedRecording, uid: string, role: string): Promise<Segment[]> => {
       const { buffer, ext } = await loadRecording(bucket, res);
+      const parsed = parseSpeechActivity(callData[`speechActivity_${uid}`]);
+      // An empty timeline is treated as "unknown": silence is never trusted
+      // over losing part of the conversation.
+      const activity = parsed && parsed.length > 0 ? parsed : null;
+
+      // Preferred: cut the track by the client's speech activity and transcribe
+      // each utterance separately (see lib/utteranceTranscribe.ts).
+      if (activity) {
+        try {
+          const { segments, stats } = await transcribeByUtterance(
+            { buffer, ext, activity },
+            {
+              decode: decodeToPcm16k,
+              cut: sliceToWav,
+              pcmDurationSec,
+              primary: transcribeUtterancePrimary,
+              fallback: transcribeUtteranceFallback,
+            }
+          );
+          console.log('[analyze] utterance track', JSON.stringify({ callId, role, intervals: activity.length, ...stats }));
+          return segments;
+        } catch (e: any) {
+          const why = e instanceof FfmpegUnavailableError ? 'ffmpeg unavailable' : 'utterance path failed';
+          console.error('[analyze] ' + why + ', falling back to full-track transcription:', e?.message);
+        }
+      }
+
       const raw = await transcribeBuffer(buffer, ext);
-      const activity = parseSpeechActivity(callData[`speechActivity_${uid}`]);
       const prepared = prepareTrack(raw.segments, raw.words, activity);
       logTrackDiagnostics(callId, role, raw, activity, prepared);
       return prepared.kept;
@@ -316,6 +374,7 @@ export async function POST(req: NextRequest) {
       try {
         // Who said what is fixed here, by uid; the model never decides it.
         const lines = buildReportLines(merged, participant.userId);
+        const learnerHebrew = collectLearnerHebrew(lines);
         const completion = await getOpenAI().chat.completions.create({
           model: 'gpt-4o',
           response_format: { type: 'json_object' },
@@ -323,7 +382,11 @@ export async function POST(req: NextRequest) {
             { role: 'system', content: SYSTEM_PROMPT },
             {
               role: 'user',
-              content: `This report is for the LEARNER. Find the LEARNER's grammar mistakes and Hebrew words and score the LEARNER's fluency. Reference corrections by line number.\n\n${formatLinesForPrompt(lines)}`,
+              content: `This report is for the LEARNER. Find the LEARNER's grammar mistakes and Hebrew words and score the LEARNER's fluency. Reference corrections by line number.${
+                learnerHebrew.length > 0
+                  ? '\n\nHebrew words/phrases the LEARNER said (in Hebrew letters; every one MUST get an entry in hebrewWords with its English translation): ' + learnerHebrew.join(', ')
+                  : ''
+              }\n\n${formatLinesForPrompt(lines)}`,
             },
           ],
         });
@@ -338,7 +401,9 @@ export async function POST(req: NextRequest) {
           callDuration: callData.durationSeconds || 0,
           transcript,
           grammarMistakes: analysis.grammarMistakes || [],
-          hebrewWords: mergeHebrewWords({ hebrewWords: analysis.hebrewWords, transcript }),
+          // Whatever the model skipped, every Hebrew word the learner said
+          // still lands in the Words to Learn table.
+          hebrewWords: ensureHebrewWords(mergeHebrewWords({ hebrewWords: analysis.hebrewWords, transcript }), transcript),
           fluencyScore: analysis.fluencyScore || null,
           summary: analysis.summary || '',
           tips: analysis.tips || [],
