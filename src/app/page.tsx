@@ -5,17 +5,17 @@ import { useRouter } from 'next/navigation';
 import { useEffect } from 'react';
 
 export default function Home() {
-  const { firebaseUser, loading } = useAuthContext();
+  const { firebaseUser, loading, needsOnboarding } = useAuthContext();
   const router = useRouter();
 
   useEffect(() => {
     if (loading) return;
     if (firebaseUser) {
-      router.replace('/partners');
+      router.replace(needsOnboarding ? '/onboarding' : '/partners');
     } else {
       router.replace('/login');
     }
-  }, [firebaseUser, loading, router]);
+  }, [firebaseUser, loading, needsOnboarding, router]);
 
   return (
     <div className="flex items-center justify-center min-h-screen">
