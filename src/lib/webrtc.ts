@@ -5,34 +5,9 @@ import {
 import { CHUNK_TIMESLICE_MS } from './recording';
 import { isRtcConnected } from './callStatus';
 import { SpeechActivityMeter } from './speechActivity';
-
-// Production should set NEXT_PUBLIC_TURN_* to a TURN server you control. The
-// public openrelay fallback is shared, rate limited and meant for development.
-function buildIceServers(): RTCConfiguration {
-  const iceServers: RTCIceServer[] = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ];
-  const turnUrls = (process.env.NEXT_PUBLIC_TURN_URLS || '').split(',').map((u) => u.trim()).filter(Boolean);
-  if (turnUrls.length > 0) {
-    iceServers.push({
-      urls: turnUrls,
-      username: process.env.NEXT_PUBLIC_TURN_USERNAME,
-      credential: process.env.NEXT_PUBLIC_TURN_CREDENTIAL,
-    });
-  } else {
-    const fallback = { username: 'openrelayproject', credential: 'openrelayproject' };
-    iceServers.push(
-      { urls: 'stun:stun.relay.metered.ca:80' },
-      { urls: 'turn:openrelay.metered.ca:80', ...fallback },
-      { urls: 'turn:openrelay.metered.ca:443', ...fallback },
-      { urls: 'turn:openrelay.metered.ca:443?transport=tcp', ...fallback },
-    );
-  }
-  return { iceServers };
-}
-
-const ICE_SERVERS: RTCConfiguration = buildIceServers();
+import { defaultRtcConfiguration, fallbackIceConfig, type IceServerConfig } from './iceServers';
+import { withRetry } from './retry';
+import { IceCandidateBuffer, createSerialQueue } from './webrtcSignaling';
 
 export class WebRTCCall {
   private pc: RTCPeerConnection;
@@ -52,23 +27,29 @@ export class WebRTCCall {
   private callId: string;
   private userId: string;
   private unsubSignaling: (() => void) | null = null;
-  private pendingCandidates: RTCIceCandidateInit[] = [];
-  private hasRemoteDescription = false;
+  private candidateBuffer = new IceCandidateBuffer();
+  private signalingQueue = createSerialQueue();
+  private processedSignalingIds = new Set<string>();
+  private isOfferer = false;
+  private iceRestartAttempted = false;
+  private iceFailureHandling = false;
   private audioContext: AudioContext | null = null;
   private mixedStream: MediaStream | null = null;
 
   onRemoteStream: ((stream: MediaStream) => void) | null = null;
   onConnectionState: ((state: RTCPeerConnectionState) => void) | null = null;
 
-  constructor(callId: string, userId: string) {
+  constructor(callId: string, userId: string, iceServers?: IceServerConfig[]) {
     this.callId = callId;
     this.userId = userId;
-    this.pc = new RTCPeerConnection(ICE_SERVERS);
+    const servers = iceServers && iceServers.length > 0 ? iceServers : fallbackIceConfig().iceServers;
+    this.pc = new RTCPeerConnection(defaultRtcConfiguration(servers));
 
     this.pc.onicecandidate = (e) => {
       if (e.candidate) {
+        console.log('[WebRTC] Local ICE candidate type:', e.candidate.type || 'unknown');
         const sigRef = collection(db, 'calls', callId, 'signaling');
-        addDoc(sigRef, {
+        const payload = {
           type: 'ice-candidate',
           from: userId,
           sdp: null,
@@ -78,8 +59,15 @@ export class WebRTCCall {
             sdpMLineIndex: e.candidate.sdpMLineIndex,
           },
           createdAt: serverTimestamp(),
+        };
+        void withRetry(() => addDoc(sigRef, payload)).catch((err) => {
+          console.warn('[WebRTC] Failed to send ICE candidate:', err);
         });
       }
+    };
+
+    this.pc.onicecandidateerror = (e) => {
+      console.warn('[WebRTC] ICE candidate error:', e.errorCode, e.errorText, e.url);
     };
 
     this.pc.ontrack = (e) => {
@@ -98,8 +86,10 @@ export class WebRTCCall {
         // can cancel its hang-up grace timer.
         notifiedConnected = true;
         this.onConnectionState?.('connected');
-      } else if (this.pc.connectionState === 'disconnected' || this.pc.connectionState === 'failed') {
-        this.onConnectionState?.(this.pc.connectionState);
+      } else if (this.pc.connectionState === 'disconnected') {
+        this.onConnectionState?.('disconnected');
+      } else if (this.pc.connectionState === 'failed') {
+        void this.handleIceFailure();
       }
     };
 
@@ -108,8 +98,32 @@ export class WebRTCCall {
       if (isRtcConnected(this.pc.iceConnectionState, this.pc.connectionState) && !notifiedConnected) {
         notifiedConnected = true;
         this.onConnectionState?.('connected');
+      } else if (this.pc.iceConnectionState === 'failed') {
+        void this.handleIceFailure();
       }
     };
+
+    this.pc.onicegatheringstatechange = () => {
+      console.log('[WebRTC] ICE gathering:', this.pc.iceGatheringState);
+    };
+  }
+
+  private async handleIceFailure() {
+    if (this.iceFailureHandling || this.pc.connectionState === 'closed') return;
+    this.iceFailureHandling = true;
+    if (!this.iceRestartAttempted && this.isOfferer) {
+      this.iceRestartAttempted = true;
+      console.warn('[WebRTC] ICE failed; restarting ICE');
+      try {
+        this.pc.restartIce();
+        await this.createOffer({ iceRestart: true });
+        this.iceFailureHandling = false;
+        return;
+      } catch (err) {
+        console.warn('[WebRTC] ICE restart failed:', err);
+      }
+    }
+    this.onConnectionState?.('failed');
   }
 
   async start(): Promise<MediaStream> {
@@ -125,72 +139,72 @@ export class WebRTCCall {
     return this.localStream;
   }
 
-  async createOffer(): Promise<void> {
-    const offer = await this.pc.createOffer();
+  async createOffer(options?: RTCOfferOptions): Promise<void> {
+    this.isOfferer = true;
+    const offer = await this.pc.createOffer(options);
     await this.pc.setLocalDescription(offer);
     const sigRef = collection(db, 'calls', this.callId, 'signaling');
-    await addDoc(sigRef, {
+    await withRetry(() => addDoc(sigRef, {
       type: 'offer',
       from: this.userId,
       sdp: offer.sdp,
       candidate: null,
       createdAt: serverTimestamp(),
-    });
+    }));
     console.log('[WebRTC] Offer sent');
   }
 
-  private async addBufferedCandidates() {
-    for (const candidate of this.pendingCandidates) {
-      try {
-        await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
-      } catch (e) {
-        console.warn('[WebRTC] Failed to add buffered candidate:', e);
-      }
+  private async addRemoteCandidate(candidate: RTCIceCandidateInit) {
+    try {
+      await this.pc.addIceCandidate(new RTCIceCandidate(candidate));
+    } catch (e) {
+      console.warn('[WebRTC] Failed to add candidate:', e);
     }
-    this.pendingCandidates = [];
+  }
+
+  private async addBufferedCandidates() {
+    for (const candidate of this.candidateBuffer.markRemoteDescriptionReady()) {
+      await this.addRemoteCandidate(candidate);
+    }
   }
 
   private listenSignaling() {
     const sigRef = collection(db, 'calls', this.callId, 'signaling');
 
     this.unsubSignaling = onSnapshot(sigRef, (snap) => {
-      snap.docChanges().forEach(async (change) => {
+      snap.docChanges().forEach((change) => {
         if (change.type !== 'added') return;
+        if (this.processedSignalingIds.has(change.doc.id)) return;
+        this.processedSignalingIds.add(change.doc.id);
         const data = change.doc.data();
         if (data.from === this.userId) return;
 
-        console.log('[WebRTC] Received signaling:', data.type);
+        this.signalingQueue.enqueue(async () => {
+          console.log('[WebRTC] Received signaling:', data.type);
 
-        if (data.type === 'offer' && data.sdp) {
-          await this.pc.setRemoteDescription({ type: 'offer', sdp: data.sdp });
-          this.hasRemoteDescription = true;
-          await this.addBufferedCandidates();
-          const answer = await this.pc.createAnswer();
-          await this.pc.setLocalDescription(answer);
-          await addDoc(sigRef, {
-            type: 'answer',
-            from: this.userId,
-            sdp: answer.sdp,
-            candidate: null,
-            createdAt: serverTimestamp(),
-          });
-          console.log('[WebRTC] Answer sent');
-        } else if (data.type === 'answer' && data.sdp) {
-          await this.pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
-          this.hasRemoteDescription = true;
-          await this.addBufferedCandidates();
-          console.log('[WebRTC] Answer received');
-        } else if (data.type === 'ice-candidate' && data.candidate) {
-          if (this.hasRemoteDescription) {
-            try {
-              await this.pc.addIceCandidate(new RTCIceCandidate(data.candidate));
-            } catch (e) {
-              console.warn('[WebRTC] Failed to add candidate:', e);
+          if (data.type === 'offer' && data.sdp) {
+            await this.pc.setRemoteDescription({ type: 'offer', sdp: data.sdp });
+            await this.addBufferedCandidates();
+            const answer = await this.pc.createAnswer();
+            await this.pc.setLocalDescription(answer);
+            await withRetry(() => addDoc(sigRef, {
+              type: 'answer',
+              from: this.userId,
+              sdp: answer.sdp,
+              candidate: null,
+              createdAt: serverTimestamp(),
+            }));
+            console.log('[WebRTC] Answer sent');
+          } else if (data.type === 'answer' && data.sdp) {
+            await this.pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
+            await this.addBufferedCandidates();
+            console.log('[WebRTC] Answer received');
+          } else if (data.type === 'ice-candidate' && data.candidate) {
+            if (this.candidateBuffer.add(data.candidate) === 'ready') {
+              await this.addRemoteCandidate(data.candidate);
             }
-          } else {
-            this.pendingCandidates.push(data.candidate);
           }
-        }
+        });
       });
     });
   }

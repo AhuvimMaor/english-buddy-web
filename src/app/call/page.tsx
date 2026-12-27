@@ -4,6 +4,7 @@ import { useAuthContext } from '@/components/AuthProvider';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useEffect, useRef, useState, useCallback, Suspense } from 'react';
 import { db, storage } from '@/lib/firebase';
+import { fetchIceServers } from '@/lib/iceServersClient';
 import { doc, addDoc, collection, onSnapshot, updateDoc, serverTimestamp, getDoc } from 'firebase/firestore';
 import { ref, uploadBytes } from 'firebase/storage';
 import { WebRTCCall } from '@/lib/webrtc';
@@ -262,6 +263,9 @@ function CallContent() {
     if (mountedRef.current) applyStatus('init_started');
 
     let cid = callIdRef.current;
+    const icePromise = firebaseUser.getIdToken()
+      .then((token) => fetchIceServers(token))
+      .catch(() => fetchIceServers(null));
     if (!isCallee) {
       try {
         const callRef = await addDoc(collection(db, 'calls'), {
@@ -285,7 +289,8 @@ function CallContent() {
       }
     }
 
-    const rtc = new WebRTCCall(cid, firebaseUser.uid);
+    const ice = await icePromise;
+    const rtc = new WebRTCCall(cid, firebaseUser.uid, ice.iceServers);
     webrtcRef.current = rtc;
 
     rtc.onRemoteStream = (stream) => {
