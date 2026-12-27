@@ -1,19 +1,14 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAuthContext } from '@/components/AuthProvider';
+import { EnglishLevelPicker } from '@/components/EnglishLevelPicker';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { EnglishLevel } from '@/types';
 
-const LEVELS: { value: EnglishLevel; label: string; desc: string }[] = [
-  { value: 'beginner', label: '🌱 Beginner', desc: 'Just starting out' },
-  { value: 'intermediate', label: '📚 Intermediate', desc: 'Can hold basic conversations' },
-  { value: 'advanced', label: '🎯 Advanced', desc: 'Fluent but want to improve' },
-];
-
 export default function RegisterPage() {
-  const { signUp, signInWithGoogle } = useAuthContext();
+  const { firebaseUser, profile, loading: authLoading, needsOnboarding, signUp, signInWithGoogle } = useAuthContext();
   const router = useRouter();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -21,6 +16,15 @@ export default function RegisterPage() {
   const [level, setLevel] = useState<EnglishLevel>('beginner');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (authLoading || !firebaseUser) return;
+    if (needsOnboarding) {
+      router.replace('/onboarding');
+      return;
+    }
+    if (profile) router.replace('/partners');
+  }, [authLoading, firebaseUser, profile, needsOnboarding, router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -78,26 +82,7 @@ export default function RegisterPage() {
             required
           />
 
-          <div>
-            <p className="font-semibold text-gray-700 mb-2">English Level</p>
-            <div className="space-y-2">
-              {LEVELS.map(l => (
-                <button
-                  key={l.value}
-                  type="button"
-                  onClick={() => setLevel(l.value)}
-                  className={`w-full text-left px-4 py-3 rounded-xl border transition ${
-                    level === l.value
-                      ? 'border-blue-500 bg-blue-50'
-                      : 'border-gray-200 hover:border-gray-300'
-                  }`}
-                >
-                  <span className="font-medium">{l.label}</span>
-                  <span className="text-gray-500 text-sm ml-2">{l.desc}</span>
-                </button>
-              ))}
-            </div>
-          </div>
+          <EnglishLevelPicker value={level} onChange={setLevel} />
 
           <button
             type="submit"
@@ -117,8 +102,8 @@ export default function RegisterPage() {
             type="button"
             onClick={async () => {
               try {
-                await signInWithGoogle();
-                router.push('/partners');
+                const plan = await signInWithGoogle(level);
+                router.push(plan?.action === 'choose' ? '/onboarding' : '/partners');
               } catch (err: any) {
                 setError(err.message);
               }

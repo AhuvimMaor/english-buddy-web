@@ -1,17 +1,26 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAuthContext } from '@/components/AuthProvider';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 
 export default function LoginPage() {
-  const { signIn, signInWithGoogle } = useAuthContext();
+  const { firebaseUser, profile, loading: authLoading, needsOnboarding, signIn, signInWithGoogle } = useAuthContext();
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (authLoading || !firebaseUser) return;
+    if (needsOnboarding) {
+      router.replace('/onboarding');
+      return;
+    }
+    if (profile) router.replace('/partners');
+  }, [authLoading, firebaseUser, profile, needsOnboarding, router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -82,8 +91,8 @@ export default function LoginPage() {
           <button
             onClick={async () => {
               try {
-                await signInWithGoogle();
-                router.push('/partners');
+                const plan = await signInWithGoogle();
+                router.push(plan?.action === 'choose' ? '/onboarding' : '/partners');
               } catch (err: any) {
                 setError(err.message);
               }

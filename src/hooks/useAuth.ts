@@ -17,17 +17,39 @@ import { getDoc } from 'firebase/firestore';
 import { doc, setDoc, onSnapshot, updateDoc, serverTimestamp } from 'firebase/firestore';
 import { auth, db } from '@/lib/firebase';
 import { EnglishLevel, UserProfile } from '@/types';
-import { resolveEnglishLevel } from '@/lib/userProfile';
+import {
+  resolveEnglishLevel,
+  planGoogleProfile,
+  readPendingGoogleLevel,
+  writePendingGoogleLevel,
+  clearPendingGoogleLevel,
+  needsGoogleLevelOnboarding,
+  type GoogleProfilePlan,
+} from '@/lib/userProfile';
 
 const EMPTY_AVAILABILITY = {
   sunday: [], monday: [], tuesday: [], wednesday: [],
   thursday: [], friday: [], saturday: [],
 };
 
+function browserSessionStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function isGoogleUser(user: FirebaseUser | null): boolean {
+  return !!user?.providerData.some(provider => provider.providerId === 'google.com');
+}
+
 export function useAuth() {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [redirectReady, setRedirectReady] = useState(false);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
@@ -35,6 +57,9 @@ export function useAuth() {
       if (!user) {
         setProfile(null);
         setLoading(false);
+      } else {
+        setProfile(null);
+        setLoading(true);
       }
     });
     return unsub;
@@ -58,6 +83,8 @@ export function useAuth() {
           resetDone = true;
           updateDoc(userRef, { inCall: false, isOnline: true }).catch(() => {});
         }
+      } else {
+        setProfile(null);
       }
       setLoading(false);
     });
@@ -121,63 +148,123 @@ export function useAuth() {
     });
   }, []);
 
-  const createUserProfile = useCallback(async (user: FirebaseUser) => {
+  const createUserProfile = useCallback(async (
+    user: FirebaseUser,
+    chosenLevel?: EnglishLevel | string | null,
+  ): Promise<GoogleProfilePlan> => {
     const userDocRef = doc(db, 'users', user.uid);
     const userDoc = await getDoc(userDocRef);
-    if (!userDoc.exists()) {
-      await setDoc(userDocRef, {
-        displayName: user.displayName || 'User',
-        email: user.email || '',
-        photoURL: user.photoURL || null,
-        englishLevel: 'beginner',
-        nativeLanguage: 'hebrew',
-        availability: EMPTY_AVAILABILITY,
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        isOnline: true,
-        inCall: false,
-        fcmToken: null,
-        totalCallMinutes: 0,
-        callCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
+    const plan = planGoogleProfile({
+      profileExists: userDoc.exists(),
+      existingLevel: userDoc.exists() ? userDoc.data()?.englishLevel : null,
+      chosenLevel,
+    });
+
+    if (plan.action === 'keep') {
       await updateDoc(userDocRef, {
         isOnline: true,
         updatedAt: serverTimestamp(),
       });
+      return plan;
     }
+
+    if (plan.action === 'choose') {
+      return plan;
+    }
+
+    await setDoc(userDocRef, {
+      displayName: user.displayName || 'User',
+      email: user.email || '',
+      photoURL: user.photoURL || null,
+      englishLevel: plan.englishLevel,
+      nativeLanguage: 'hebrew',
+      availability: EMPTY_AVAILABILITY,
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      isOnline: true,
+      inCall: false,
+      fcmToken: null,
+      totalCallMinutes: 0,
+      callCount: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return plan;
+  }, []);
+
+  const consumePendingGoogleLevel = useCallback((): EnglishLevel | null => {
+    const storage = browserSessionStorage();
+    if (!storage) return null;
+    const pending = readPendingGoogleLevel(storage);
+    clearPendingGoogleLevel(storage);
+    return pending;
   }, []);
 
   // Handle redirect result on page load
   useEffect(() => {
     getRedirectResult(auth).then(async (result) => {
       if (result?.user) {
-        await createUserProfile(result.user);
+        await createUserProfile(result.user, consumePendingGoogleLevel());
       }
-    }).catch(() => {});
-  }, [createUserProfile]);
+    }).catch(() => {}).finally(() => {
+      setRedirectReady(true);
+    });
+  }, [createUserProfile, consumePendingGoogleLevel]);
 
-  const signInWithGoogle = useCallback(async () => {
+  const signInWithGoogle = useCallback(async (englishLevel?: EnglishLevel): Promise<GoogleProfilePlan | void> => {
     const provider = new GoogleAuthProvider();
+    const storage = browserSessionStorage();
+    if (storage) {
+      if (englishLevel) writePendingGoogleLevel(storage, englishLevel);
+      else clearPendingGoogleLevel(storage);
+    }
     try {
       const cred = await signInWithPopup(auth, provider);
-      await createUserProfile(cred.user);
+      const pending = storage ? readPendingGoogleLevel(storage) : null;
+      const plan = await createUserProfile(cred.user, englishLevel ?? pending);
+      if (storage) clearPendingGoogleLevel(storage);
+      return plan;
     } catch (err: any) {
       if (err.code === 'auth/popup-blocked' || err.code === 'auth/popup-closed-by-user') {
         await signInWithRedirect(auth, provider);
-      } else {
-        throw err;
+        return;
       }
+      if (storage) clearPendingGoogleLevel(storage);
+      throw err;
     }
-  }, []);
+  }, [createUserProfile]);
+
+  const completeGoogleProfile = useCallback(async (englishLevel: EnglishLevel) => {
+    if (!firebaseUser) throw new Error('Not signed in');
+    const plan = await createUserProfile(firebaseUser, englishLevel);
+    if (plan.action === 'choose') {
+      throw new Error('Please choose your English level');
+    }
+    return plan;
+  }, [firebaseUser, createUserProfile]);
 
   const signOut = useCallback(async () => {
     if (firebaseUser) {
-      await updateDoc(doc(db, 'users', firebaseUser.uid), { isOnline: false });
+      await updateDoc(doc(db, 'users', firebaseUser.uid), { isOnline: false }).catch(() => {});
     }
     await firebaseSignOut(auth);
   }, [firebaseUser]);
 
-  return { firebaseUser, profile, loading, signIn, signUp, signInWithGoogle, signOut };
+  const authLoading = loading || !redirectReady;
+  const needsOnboarding = needsGoogleLevelOnboarding({
+    signedIn: !!firebaseUser,
+    isGoogleUser: isGoogleUser(firebaseUser),
+    profileExists: !!profile,
+  }) && !authLoading;
+
+  return {
+    firebaseUser,
+    profile,
+    loading: authLoading,
+    needsOnboarding,
+    signIn,
+    signUp,
+    signInWithGoogle,
+    completeGoogleProfile,
+    signOut,
+  };
 }
