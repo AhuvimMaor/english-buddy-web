@@ -32,7 +32,12 @@ npm run dev                  # http://localhost:3000
 
 - Set every variable in `.env.example`. `INTERNAL_API_SECRET` must be a long random string.
 - Deploy `firestore.rules` and `storage.rules` (`firebase deploy --only firestore:rules,storage`). The app relies on them: users can only read their own calls, recordings and reports.
-- Use your own TURN server (`NEXT_PUBLIC_TURN_*`). The built-in public relay is for development only.
+- Configure a dedicated TURN server with **server-only** Railway variables (never `NEXT_PUBLIC_*`). The browser loads ICE servers from `GET /api/ice-servers` after sign-in. If those vars are missing, the app logs a warning and falls back to public STUN/TURN so calls still start.
+  - **Recommended:** Cloudflare Realtime TURN — `CLOUDFLARE_TURN_KEY_ID` and `CLOUDFLARE_TURN_API_TOKEN` (Realtime → TURN Server → create a TURN key). Ephemeral credentials, anycast, UDP/TCP/TLS on 80/443.
+  - Metered: `METERED_TURN_APP_NAME` and `METERED_TURN_API_KEY` (optional `METERED_TURN_REGION`).
+  - Self-hosted coturn: `TURN_URLS` plus `TURN_SECRET` (ephemeral HMAC credentials) or `TURN_USERNAME` + `TURN_CREDENTIAL`.
+  - Optional: `TURN_TTL_SECONDS` (default 43200).
+  - Legacy `NEXT_PUBLIC_TURN_*` still works on the server during migration, but those values are visible in the client bundle.
 - `/api/analyze` needs a Firebase ID token and are rate limited per user. The limiter is in memory, so use a shared store if you run more than one instance.
 - Health check: `GET /api/health`.
 - The mobile apps load the live Railway URL (`capacitor.config.ts`), so web changes ship by deploying the site.
